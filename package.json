@@ -1,0 +1,9 @@
+{
+  "name": "claude-trace",
+  "private": true,
+  "description": "Local viewer for Claude Code sessions",
+  "scripts": {
+    "dev": "node dev.js",
+    "build": "node build.js"
+  }
+}
