@@ -114,7 +114,8 @@ module.exports = [
       const r = await h.judgeRun(b.turns, { sentences: [] }, { attrOpts: { compactions: b.info.compactions } });
       if (r.error) throw r.error;
       assert.ok(r.calls.length > 0, 'judge called the model');
-      assert.ok(!/lost_ident_5150/.test(r.prompt), 'pre-boundary tool result sent to the judge for a post-boundary answer');
+      // the identifier may appear in the header of a post-boundary call (its arguments); excerpt contents must not carry it
+      assert.ok(!h.excerpts(r.prompt).some((e) => /lost_ident_5150/.test(e.text)), 'pre-boundary tool result sent to the judge for a post-boundary answer');
     },
   },
   {

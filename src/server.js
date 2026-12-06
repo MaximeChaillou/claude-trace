@@ -241,6 +241,21 @@ const REMINDER_RE = /<system-reminder>([\s\S]*?)<\/system-reminder>/g;
 
 /** An entry with no declared origin (older transcripts) is treated as human. */
 const isHuman = (origin) => !(origin && origin.kind && origin.kind !== 'human');
+// origin.kind values whose sender is known; any other kind is shown as is and counted (info.unknownOrigin)
+const AGENT_ORIGINS = new Set(['peer', 'coordinator']);
+const TASK_ORIGIN = 'task-notification';
+const INTERRUPT_RE = /^\[Request interrupted by user( for tool use)?\]$/;
+/**
+ * Label of a message that did not come from the user: task notification, another agent, or an unknown origin.
+ * Returns null for a human (or undeclared) origin. unknown: the kind is not recognised (never guessed).
+ */
+function originLabel(origin, text) {
+  const kind = origin && typeof origin.kind === 'string' ? origin.kind : null;
+  if (kind === TASK_ORIGIN || /^<task-notification>/.test(text || '')) return { label: 'Task notification', cat: 'context', kind: kind || TASK_ORIGIN };
+  if (!kind || kind === 'human') return null;
+  if (AGENT_ORIGINS.has(kind)) return { label: 'Message from another agent · ' + clip(typeof origin.name === 'string' && origin.name ? origin.name : kind, 40), cat: 'agent', kind };
+  return { label: 'Origin · ' + clip(kind, 40), cat: 'context', kind, unknown: true };
+}
 
 function blocksOf(content) {
   if (typeof content === 'string') return [{ type: 'text', text: content }];
@@ -267,9 +282,12 @@ function readUserLine(r) {
     const a = /<command-args>([\s\S]*?)<\/command-args>/.exec(text);
     command = (cmd[1].trim() + ' ' + (a ? a[1].trim() : '')).trim();
   }
-  const localOutput = /^<(local-command-stdout|local-command-stderr|local-command-caveat|task-notification|bash-stdout|bash-stderr|bash-input)>/.test(text);
-  const isPrompt = !toolResults.length && !r.isMeta && !r.isCompactSummary && !localOutput && (text.length > 0 || images > 0);
-  return { blocks, toolResults, injected, text, images, command, isPrompt, localOutput };
+  const taskNotification = /^<task-notification>/.test(text) || !!(r.origin && r.origin.kind === TASK_ORIGIN);
+  const localOutput = !taskNotification && /^<(local-command-stdout|local-command-stderr|local-command-caveat|bash-stdout|bash-stderr|bash-input)>/.test(text);
+  // "[Request interrupted by user]" is written by Claude Code when the user stops a turn: not an entry
+  const interrupted = !toolResults.length && !images && INTERRUPT_RE.test(text);
+  const isPrompt = !toolResults.length && !r.isMeta && !r.isCompactSummary && !localOutput && !taskNotification && !interrupted && (text.length > 0 || images > 0);
+  return { blocks, toolResults, injected, text, images, command, isPrompt, localOutput, taskNotification, interrupted };
 }
 
 function resultText(content) {
@@ -409,6 +427,10 @@ const shortHash = (s) => crypto.createHash('sha1').update(String(s)).digest('hex
  *    position, never from its rank in the session: prepending rows (Desktop metadata) or re-importing
  *    leaves it unchanged. A source is identified by attribution.sourceKey(S) = uid + '#' + part.
  *    sid stays a per-read sequence number for display and must not be stored in a cache.
+ * 4. Messages not typed by the user (change 8). "[Request interrupted by user]" rows are 'log' steps
+ *    (subtype 'interrupted'), never entries. Task notifications and messages from another agent keep
+ *    their origin in the label (originLabel); an unrecognised origin.kind is shown as is, flagged
+ *    unknownOrigin and counted in info.unknownOrigin. An API error or <synthetic> text is never final.
  */
 const SYSTEM_LOG = new Set(['turn_duration', 'api_error', 'away_summary', 'informational', 'bridge_status', 'compact_boundary']);
 const SYSTEM_CONTEXT = new Set(['init', 'local_command']);
@@ -421,7 +443,7 @@ function build(rows) {
   const toolById = new Map();
   const other = {};
   const sidechain = [];
-  const info = { cwd: null, version: null, entrypoint: null, gitBranch: null, title: null, models: new Set(), first: null, last: null, compactions: [], unknownSystem: {} };
+  const info = { cwd: null, version: null, entrypoint: null, gitBranch: null, title: null, models: new Set(), first: null, last: null, compactions: [], unknownSystem: {}, unknownOrigin: {} };
   let lastContextHash = {};
   let epoch = 0;
 
@@ -472,6 +494,10 @@ function build(rows) {
             turn().steps.push({ kind: 'tool', cat: 'internal', name: '(result without call)', input: null, result: text, resultLen: text.length, isError: !!b.is_error, ...base(r), uid: uidOf(r, 'r' + bi) });
           }
         }
+        if (u.interrupted) {
+          flushPending();
+          turn().steps.push({ kind: 'log', cat: 'context', subtype: 'interrupted', label: 'Request interrupted by user', text: u.text, hash: shortHash(u.text), ...base(r), uid: uidOf(r, 'i') });
+        }
         if (u.isPrompt) {
           const prompt = {
             text: u.command ? u.command : u.text, raw: u.command ? u.text : null,
@@ -482,13 +508,16 @@ function build(rows) {
           cur = newTurn(prompt);
           if (pending.length) { cur.steps.push(...pending); pending = []; }
         } else if (!u.toolResults.length || u.text || u.injected.length) {
-          const text = [u.text, ...u.injected].filter(Boolean).join('\n\n');
+          const text = [u.interrupted ? '' : u.text, ...u.injected].filter(Boolean).join('\n\n');
           if (text) {
+            const from = r.isCompactSummary || u.interrupted ? null : originLabel(r.origin, u.text);
             const step = {
-              kind: 'context', cat: r.isCompactSummary ? 'context' : 'context',
-              label: r.isCompactSummary ? 'Compaction summary' : u.localOutput ? 'Local command output' : 'System reminder',
+              kind: 'context', cat: from ? from.cat : 'context',
+              label: r.isCompactSummary ? 'Compaction summary' : from ? from.label : u.localOutput ? 'Local command output' : 'System reminder',
               text, hash: shortHash(text), ...base(r), uid: uidOf(r, 'c'),
             };
+            if (from) step.origin = from.kind;
+            if (from && from.unknown) { step.unknownOrigin = true; info.unknownOrigin[from.kind] = (info.unknownOrigin[from.kind] || 0) + 1; }
             if (r.isCompactSummary) step.compactSummary = true;
             if (u.toolResults.length) { flushPending(); turn().steps.push(step); } else pending.push(step);
           }
@@ -526,9 +555,12 @@ function build(rows) {
         if (a.type === 'queued_command' && a.prompt) {
           // message that arrived while the turn was running: typed by the user, or sent by another agent or a task
           const q = readUserLine({ message: { content: a.prompt } });
-          const human = !a.isMeta && isHuman(a.origin);
-          const from = a.origin && typeof a.origin.name === 'string' ? ' · ' + clip(a.origin.name, 40) : '';
-          const step = { kind: 'context', cat: human ? 'user' : 'agent', label: human ? ATTACHMENT_LABELS.queued_command : 'Message from another agent' + from, origin: (a.origin && a.origin.kind) || null, attachmentType: a.type, text: q.command || q.text, hash: shortHash(q.text), ...base(r), ts: a.timestamp || r.timestamp || null, uid: uidOf(r, 'q') };
+          const from = originLabel(a.origin, q.text);
+          const human = !a.isMeta && !from;
+          // isMeta without a declared origin: sent by another agent, sender unknown
+          const label = human ? ATTACHMENT_LABELS.queued_command : from ? from.label : 'Message from another agent';
+          const step = { kind: 'context', cat: human ? 'user' : from ? from.cat : 'agent', label, origin: (a.origin && a.origin.kind) || null, attachmentType: a.type, text: q.command || q.text, hash: shortHash(q.text), ...base(r), ts: a.timestamp || r.timestamp || null, uid: uidOf(r, 'q') };
+          if (from && from.unknown) { step.unknownOrigin = true; info.unknownOrigin[from.kind] = (info.unknownOrigin[from.kind] || 0) + 1; }
           (cur ? cur.steps : pending).push(step);
           break;
         }
@@ -591,10 +623,10 @@ function build(rows) {
   }
 
   for (const t of turns) {
-    // final response = texts after the last tool call
+    // final response = texts after the last tool call; an API error or <synthetic> text is not an answer
     let lastTool = -1;
     t.steps.forEach((s, i) => { if (s.kind === 'tool') lastTool = i; });
-    t.steps.forEach((s, i) => { if (s.kind === 'text' && i > lastTool) s.final = true; });
+    t.steps.forEach((s, i) => { if (s.kind === 'text' && i > lastTool && !s.apiError && s.model !== '<synthetic>') s.final = true; });
     // usage: once per model request (lines of the same request repeat the usage)
     const u = { requests: t._msgs.size, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, maxContext: 0 };
     for (const x of t._msgs.values()) {
@@ -700,18 +732,23 @@ async function attachRaw(b, rows, entry, subagents) {
   }
   // sources: exact system prompt and tool definitions, just before the request that received them
   const seen = new Set();
+  const cmodel = compactionModel(b.info.compactions);
   for (const t of b.turns) {
     if (!t.requests) continue;
     const msgs = [...new Set(t.steps.map((s) => s.msg).filter((m) => m && t.requests[m]))];
     const finals = t.steps.filter((s) => s.final && s.msg && t.requests[s.msg]);
-    const want = [...new Set([msgs[0], finals.length ? finals[finals.length - 1].msg : null].filter(Boolean))];
+    // first request of the entry, and of each compaction epoch inside it, plus the request of the final answer
+    const firstOfEpoch = msgs.filter((m, i) => i === 0 || cmodel.epochOf(main.minLine.get(m)) !== cmodel.epochOf(main.minLine.get(msgs[i - 1])));
+    const want = [...new Set([...firstOfEpoch, finals.length ? finals[finals.length - 1].msg : null].filter(Boolean))];
     for (const msg of want) {
       const req = t.requests[msg];
       let ctx = null;
       try { ctx = await RAW.requestContext(req.request_id); } catch { /* file gone */ }
       if (!ctx) continue;
       const line = main.minLine.get(msg) - 0.5;
-      const add = (o) => { const k = o.cat + '\u0000' + o.label + '\u0000' + o.text; if (seen.has(k)) return; seen.add(k); out.extra.push({ ...o, turn: t.index, sid: 'req:' + req.request_id, uid: 'req:' + req.request_id, req: req.request_id, line, order: line, static: true }); };
+      // one copy per compaction epoch: after a boundary the request carries it again and the old copy is gone
+      const ep = cmodel.epochOf(line);
+      const add = (o) => { const k = ep + '\u0000' + o.cat + '\u0000' + o.label + '\u0000' + o.text; if (seen.has(k)) return; seen.add(k); out.extra.push({ ...o, turn: t.index, sid: 'req:' + req.request_id, uid: 'req:' + req.request_id, req: req.request_id, line, order: line, static: true }); };
       if (ctx.systemText) add({ cat: 'context', label: 'Exact system prompt (request)', sub: clip(ctx.systemText, 90), part: 'rawsys', text: ctx.systemText });
       for (const x of ctx.tools) if (x.text) add({ cat: 'tooldef', label: 'Tool description · ' + x.name, sub: clip(x.text, 90), part: 'rawtool', tool: x.name, text: x.text });
     }
@@ -737,6 +774,33 @@ function blobify(node, blobs) {
   return node;
 }
 
+/**
+ * Fingerprint of everything a session read depends on, request bodies excepted: the transcript, the
+ * subagents folder (file count, latest mtime, total size) and, for Claude Desktop, the metadata file.
+ * Shared with the dashboard (stats.js, deps.sessionStamp) so both caches expire on the same changes.
+ */
+async function sessionStamp(entry) {
+  const parts = [entry.mtimeMs, entry.size];
+  const dir = entry.subDir || path.join(entry.dir, entry.id, 'subagents');
+  let n = 0, latest = 0, bytes = 0;
+  let files = [];
+  try { files = await fs.promises.readdir(dir); } catch { /* no subagents */ }
+  for (const f of files) {
+    let st;
+    try { st = await fs.promises.stat(path.join(dir, f)); } catch { continue; }
+    if (!st.isFile()) continue;
+    n++; bytes += st.size; if (st.mtimeMs > latest) latest = st.mtimeMs;
+  }
+  parts.push('s' + n, latest, bytes);
+  if (entry.source === 'desktop' && entry.metaFile) {
+    let st = null;
+    try { st = await fs.promises.stat(entry.metaFile); } catch { /* metadata gone */ }
+    parts.push('m' + (st ? st.mtimeMs + ':' + st.size : '-'));
+  }
+  return parts.join(':');
+}
+const chatStamp = async (entry) => (await sessionStamp(entry)) + ':' + RAW.rawStamp();
+
 const chatCache = new Map(); // key -> { stamp, payload, blobs }
 /**
  * Read without analysis, for the dashboard: turns, steps and subagents only.
@@ -755,21 +819,22 @@ async function getChatLite(entry) {
 }
 // concurrent analysis requests share one read of the session instead of each re-reading it
 const chatLoading = new Map(); // key -> { stamp, promise }
-function getChat(entry) {
-  const stamp = entry.mtimeMs + ':' + entry.size + ':' + RAW.rawStamp();
+async function getChat(entry) {
+  // computed before reading: a file changed during the read gives a different stamp next time
+  const stamp = await chatStamp(entry);
   const hit = chatCache.get(entry.key);
   if (hit && hit.stamp === stamp) return Promise.resolve(hit);
   const cur = chatLoading.get(entry.key);
   if (cur && cur.stamp === stamp) return cur.promise;
-  const promise = loadChat(entry).finally(() => { if (chatLoading.get(entry.key) === job) chatLoading.delete(entry.key); });
+  const promise = loadChat(entry, stamp).finally(() => { if (chatLoading.get(entry.key) === job) chatLoading.delete(entry.key); });
   const job = { stamp, promise };
   chatLoading.set(entry.key, job);
   return promise;
 }
 /** Drops the parsed session, and any read in progress (it started before the change), so the next read sees new results. */
 function dropChat(key) { chatCache.delete(key); chatLoading.delete(key); }
-async function loadChat(entry) {
-  const stamp = entry.mtimeMs + ':' + entry.size + ':' + RAW.rawStamp();
+async function loadChat(entry, stamp) {
+  if (stamp == null) stamp = await chatStamp(entry);
   const hit = chatCache.get(entry.key);
   if (hit && hit.stamp === stamp) return hit;
   const { rows, bad } = await loadRows(entry.file);
@@ -1064,7 +1129,7 @@ function send(res, code, body, type) {
 const json = (res, code, obj) => send(res, code, JSON.stringify(obj));
 
 // dashboard: per-session records cached in ~/.claude-trace/stats-cache.json, rules in rules.json
-const STATS = createStats({ scanIndex, getChat: getChatLite, summarize, getRaw: () => RAW });
+const STATS = createStats({ scanIndex, getChat: getChatLite, summarize, getRaw: () => RAW, sessionStamp });
 const statsQuery = (url) => ({ days: url.searchParams.get('days') || '', source: url.searchParams.get('source') || '', project: url.searchParams.get('project') || '',
   metric: url.searchParams.get('metric') || '', item: url.searchParams.get('item') || '', mode: url.searchParams.get('mode') || '', group: url.searchParams.get('group') || '' });
 
@@ -1284,4 +1349,4 @@ if (require.main === module) {
   if (opt.compactRaw) compactCli().then((code) => process.exit(code), (e) => { console.error('Compaction failed: ' + e.message); process.exit(1); });
   else start(opt.port, 0);
 }
-module.exports = { build, categorize, readUserLine, scanIndex, DESKTOP_ROOTS, attachRaw, loadSubagents, RAW, RAW_DIRS, RAW_COMPACT_DIR };
+module.exports = { build, categorize, readUserLine, sessionStamp, scanIndex, DESKTOP_ROOTS, attachRaw, loadSubagents, RAW, RAW_DIRS, RAW_COMPACT_DIR };

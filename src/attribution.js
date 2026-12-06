@@ -296,7 +296,7 @@ function attribute(turns, opts) {
       s.sid = ++sid;
       if (s.uid == null) s.uid = 'seq' + s.sid; // synthetic steps only: real ones get theirs in build()
       if (s.kind === 'context') {
-        addSource({ cat: s.cat, label: s.label, sub: clip(s.text || '', 90), turn: ti, sid: s.sid, part: 'text', line: s.line, order: s.line, text: s.text, static: s.cat !== 'user' && s.attachmentType !== 'queued_command' && !s.compactSummary, compactSummary: s.compactSummary || undefined, attachmentType: s.attachmentType || null, guide: s.attachmentType === 'mcp_instructions_delta' || s.attachmentType === 'skill_listing', ...life(s) });
+        addSource({ cat: s.cat, label: s.label, sub: clip(s.text || '', 90), turn: ti, sid: s.sid, part: 'text', line: s.line, order: s.line, text: s.text, static: s.cat !== 'user' && s.cat !== 'agent' && s.attachmentType !== 'queued_command' && !s.compactSummary, compactSummary: s.compactSummary || undefined, attachmentType: s.attachmentType || null, guide: s.attachmentType === 'mcp_instructions_delta' || s.attachmentType === 'skill_listing', ...life(s) });
       } else if (s.kind === 'tool') {
         const leaves = [];
         stringLeaves(s.input, '', leaves);
@@ -310,7 +310,8 @@ function attribute(turns, opts) {
       } else if (s.kind === 'text' && typeof s.text === 'string') {
         const T = makeTarget(s.text, 'answer');
         if (T.tok.n.length) targets.push(Object.assign(T, { order: s.line, epoch: s.epoch || 0, turn: ti, step: s }));
-        if (s.final) addSource({ cat: 'history', label: 'Answer to entry ' + ti, sub: clip(s.text, 90), turn: ti, sid: s.sid, part: 'final', line: s.line, order: s.line, text: s.text, ...life(s) });
+        // an API error or <synthetic> text is not an answer (build() never marks it final; synthetic steps may)
+        if (s.final && !s.apiError && s.model !== '<synthetic>') addSource({ cat: 'history', label: 'Answer to entry ' + ti, sub: clip(s.text, 90), turn: ti, sid: s.sid, part: 'final', line: s.line, order: s.line, text: s.text, ...life(s) });
       }
     }
   }

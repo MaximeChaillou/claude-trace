@@ -5,7 +5,8 @@
  * Computing a session reuses a read without analysis (getChat: turns, steps, subagents) and summarize
  * (title, dates). No analysis (word-for-word, judge, links) is run here: those only cover the session
  * shown in the page. A compact summary is kept per session in ~/.claude-trace/stats-cache.json and
- * invalidated by the transcript's modification time and size, and by the tools targeted by the rules.
+ * invalidated by the session stamp (deps.sessionStamp: transcript, subagent files and Desktop metadata;
+ * transcript modification time and size when not provided), and by the tools targeted by the rules.
  * Only sessions that changed are reread.
  *
  * Guideline-compliance rules live in ~/.claude-trace/rules.json (created with three examples if missing).
@@ -22,7 +23,7 @@ const CACHE_FILE = path.join(HOME, 'stats-cache.json');
 const RULES_FILE = path.join(HOME, 'rules.json');
 const CACHE_FORMAT = 'claude-trace-stats';
 // bump whenever the content of a session record changes: the old cache is then ignored
-const CACHE_VERSION = 7;
+const CACHE_VERSION = 8;
 const estTok = (chars) => Math.round((chars || 0) / 4); // estimate: about 4 characters per token
 const EDIT_TOOLS = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit']);
 const norm = (s) => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
@@ -150,10 +151,11 @@ function testCond(c, input) {
 
 // ---------- session record ----------
 const ruleTools = (rules) => [...new Set(rules.map((r) => r.tool))].sort();
+const fileStamp = (entry) => entry.mtimeMs + ':' + entry.size;
 function computeSession(entry, rec, summary, ctx) {
   const turns = rec.turns;
   const out = {
-    v: CACHE_VERSION, stamp: entry.mtimeMs + ':' + entry.size, key: entry.key, sid: ctx.sessionId,
+    v: CACHE_VERSION, stamp: ctx.stamp || fileStamp(entry), key: entry.key, sid: ctx.sessionId,
     source: entry.source || 'code', projectDir: entry.projectDir, projectName: entry.projectName || null,
     cwd: (summary && summary.cwd) || entry.projectCwd || null, title: (summary && summary.title) || entry.title || null,
     first: summary && summary.first, last: (summary && summary.last) || new Date(entry.mtimeMs).toISOString(),
@@ -161,13 +163,17 @@ function computeSession(entry, rec, summary, ctx) {
     loaded: { skill: {}, mcp: {}, memory: {}, tool: {} }, used: { skill: [], mcp: [], memory: [], tool: [] },
     toolNames: [], ruleTools: ctx.ruleTools, ruleCalls: [],
     waste: { reread: [], retry: [] },
+    compactions: 0,        // compact_boundary rows of the main thread
+    rereadCompacted: 0,    // repeated reads not counted as waste: the previous one was compacted out of the context
   };
   const used = { skill: new Set(), mcp: new Set(), memory: new Set(), tool: new Set() };
   const load = (kind, name, label) => { if (!name) return; const k = kind === 'mcp' ? norm(name) : String(name); if (!(k in out.loaded[kind])) out.loaded[kind][k] = String(label || name); };
   const use = (kind, name, label) => { if (!name) return; load(kind, name, label); used[kind].add(kind === 'mcp' ? norm(name) : String(name)); };
   const ruleRes = ctx.ruleRes;
   const toolNames = new Set();
-  const reads = new Map(); // path|offset|limit -> read in the session, with no known change since
+  const reads = new Map(); // path|offset|limit -> previous Read step in the session, with no known change since
+  // a step whose liveTo is before the epoch of the current step is no longer in the context (build: compaction contract)
+  const compactedOut = (prev, s) => prev && typeof prev.liveTo === 'number' && typeof s.epoch === 'number' && prev.liveTo < s.epoch;
 
   const onCall = (s, t, agentId, navLine) => {
     toolNames.add(s.name);
@@ -207,6 +213,8 @@ function computeSession(entry, rec, summary, ctx) {
 
     const tools = t.steps.filter((s) => s.kind === 'tool');
     for (const s of t.steps) {
+      if (s.kind === 'log' && s.subtype === 'compact_boundary') out.compactions++;
+      // only context steps count as loaded context: journal rows (kind 'log') never reach the model
       if (s.kind === 'context') {
         const items = Array.isArray(s.items) ? s.items : [];
         if (s.attachmentType === 'skill_listing') items.forEach((n) => load('skill', n));
@@ -226,8 +234,10 @@ function computeSession(entry, rec, summary, ctx) {
       const fp = s.input && s.input.file_path;
       if (s.name === 'Read' && typeof fp === 'string' && !s.isError) {
         const k = fp + '|' + (s.input.offset || '') + '|' + (s.input.limit || '');
-        if (reads.has(k)) out.waste.reread.push({ t: t.index, l: s.line, k: estTok(len), n: base(fp) });
-        else reads.set(k, true);
+        const prev = reads.get(k);
+        if (!prev) reads.set(k, s);
+        else if (compactedOut(prev, s)) { out.rereadCompacted++; reads.set(k, s); } // re-read after compaction: not waste
+        else out.waste.reread.push({ t: t.index, l: s.line, k: estTok(len), n: base(fp) });
       } else if (EDIT_TOOLS.has(s.name) && typeof (fp || (s.input && s.input.notebook_path)) === 'string') {
         const p = fp || s.input.notebook_path;
         for (const k of [...reads.keys()]) if (k.startsWith(p + '|')) reads.delete(k);
@@ -278,6 +288,13 @@ function evalRule(rule, rec) {
 
 function createStats(deps) {
   const { scanIndex, getChat, summarize } = deps;
+  // session stamp: deps.sessionStamp(entry) covers subagent files and Desktop metadata; transcript only otherwise
+  async function stampOf(entry) {
+    if (typeof deps.sessionStamp === 'function') {
+      try { const v = await deps.sessionStamp(entry); if (v != null && v !== '') return String(v); } catch { /* fall back */ }
+    }
+    return fileStamp(entry);
+  }
   let cache = null;          // key -> record
   let dirty = false;
   let running = null;
@@ -337,7 +354,7 @@ function createStats(deps) {
     const keys = new Set();
     for (const entry of index) {
       keys.add(entry.key);
-      const stamp = entry.mtimeMs + ':' + entry.size;
+      const stamp = await stampOf(entry);
       const old = cache.get(entry.key);
       let valid = old && old.v === CACHE_VERSION && old.stamp === stamp;
       if (valid && stable(old.ruleTools) !== stable(tools)) {
@@ -352,7 +369,7 @@ function createStats(deps) {
           let summary = null;
           try { summary = await summarize(entry); } catch { /* default title */ }
           const sessionId = entry.format === 'audit' ? null : path.basename(entry.file, '.jsonl');
-          cache.set(entry.key, computeSession(entry, rec, summary, { ruleTools: tools, ruleRes, sessionId, intern }));
+          cache.set(entry.key, computeSession(entry, rec, summary, { ruleTools: tools, ruleRes, sessionId, intern, stamp }));
         } catch (e) {
           cache.set(entry.key, { v: CACHE_VERSION, stamp, key: entry.key, error: String((e && e.message) || e), source: entry.source || 'code', projectDir: entry.projectDir, ruleTools: tools, toolNames: [] });
         }
@@ -390,15 +407,19 @@ function createStats(deps) {
     const bySession = new Map();
     let withRaw = null;
     try { if (typeof raw.rawSessions === 'function') withRaw = new Set(raw.rawSessions()); } catch { withRaw = null; }
+    // request bodies change without the transcript changing: the memo also depends on the raw folder's stamp
+    let rawStamp = '';
+    try { if (typeof raw.rawStamp === 'function') rawStamp = String(raw.rawStamp()); } catch { rawStamp = ''; }
     for (const r of recs) {
       if (!r.sid || (withRaw && !withRaw.has(r.sid))) continue;
       const hit = rawMemo.get(r.key);
+      const memoStamp = r.stamp + '|' + rawStamp;
       let rows;
-      if (hit && hit.stamp === r.stamp) rows = hit.rows;
+      if (hit && hit.stamp === memoStamp) rows = hit.rows;
       else {
         try { rows = await raw.rawForSession(r.sid); } catch { rows = []; }
         rows = Array.isArray(rows) ? rows.map((x) => ({ sizes: x && x.sizes, toolSizes: x && Array.isArray(x.toolSizes) ? x.toolSizes : [], match: x && x.match, message_uuid: x && x.message_uuid, message_id: x && x.message_id })) : [];
-        rawMemo.set(r.key, { stamp: r.stamp, rows });
+        rawMemo.set(r.key, { stamp: memoStamp, rows });
       }
       if (rows.length) bySession.set(r.key, rows);
     }
@@ -497,6 +518,9 @@ function createStats(deps) {
       for (const r of recs) { const l = r.waste[cat]; if (!l.length) continue; sessions++; count += l.length; for (const x of l) tokens += x.k; }
       waste[cat] = { count, tokens, sessions };
     }
+    // compaction: sessions compacted, boundaries, repeated reads left out of reread because they follow a compaction
+    waste.compaction = { sessions: 0, boundaries: 0, rereads: 0 };
+    for (const r of recs) { if (r.compactions) { waste.compaction.sessions++; waste.compaction.boundaries += r.compactions; } waste.compaction.rereads += r.rereadCompacted || 0; }
 
     return {
       computed: { sessions: all.length, errors, recomputed: progress.recomputed, ms: progress.ms, at: progress.at },

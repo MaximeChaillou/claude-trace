@@ -25,9 +25,12 @@
  *       opts.rows: lines already read from the main transcript (avoids rereading).
  *       summary = { request_id, message_uuid, message_id, query_source, timestamp, model,
  *                  match: { kind: 'step'|'subagent'|'none', agentId?, by? },
- *                  sizes: { tools, system, systemMsgs, history, toolResults, other, total }   bytes, thread's accumulated context
- *                         (system = system field, systemMsgs = "system" role messages)
- *                  sent:  same keys, bytes of the request file alone
+ *                  sizes: { tools, system, systemMsgs, history, toolResults, other, total, media }   thread's accumulated context
+ *                         bytes of text (system = system field, systemMsgs = "system" role messages); total = text bytes;
+ *                         media = { count, bytes }: image and document blocks with a binary source (base64, url, file),
+ *                         counted apart, their payload excluded from every text part (no token estimate from base64);
+ *                         tools = the effective tool set (top-level tools, tool_addition, tool_removal) = Σ toolSizes
+ *                  sent:  same keys, bytes of the request file alone (total + media.bytes = file bytes)
  *                  toolSizes: [{ name, bytes }], usage: { input, cacheRead, cacheWrite, output } | null, stop_reason,
  *                  prev (previous_message_id of a thread continuation), threaded, chain (thread length),
  *                  complete (whole thread found), compacted }
@@ -64,6 +67,9 @@ const B = (x) => (x === undefined ? 0 : Buffer.byteLength(JSON.stringify(x)));
 const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
 const pick = (r, keys) => { const o = {}; for (const k of keys) if (r[k] !== undefined) o[k] = r[k]; return o; };
 const isHeader = (t) => /^x-anthropic-billing-header:/.test(t);
+const isHeaderBlock = (b) => !!(b && typeof b === 'object' && typeof b.text === 'string' && isHeader(b.text));
+// Shape of computeParts' output; stored in compacted records, which are recomputed when it differs (no migration).
+const PARTS_VERSION = 2;
 
 // ---------- index ----------
 const idxCache = new Map(); // file -> { stamp, rows }
@@ -194,39 +200,86 @@ function usageOf(resp) {
   if (!u || typeof u !== 'object') return null;
   return { input: u.input_tokens || 0, cacheRead: u.cache_read_input_tokens || 0, cacheWrite: u.cache_creation_input_tokens || 0, output: u.output_tokens || 0 };
 }
-/** Sizes of a single request, by part. Structural bytes (keys, settings, metadata) go into "other". */
+/**
+ * Media blocks: image or document whose source is binary (base64 data, url, file id). A document with a text
+ * or content source is text (its content is walked for nested media). Splits a value's JSON bytes into text
+ * bytes and media payload bytes (the base64 data), with the media block count.
+ */
+const MEDIA_TYPES = new Set(['image', 'document']);
+const MEDIA_HINT = /"type":"(image|document)"/;
+function splitMedia(v) {
+  if (v === undefined) return { text: 0, count: 0, bytes: 0 };
+  const json = JSON.stringify(v);
+  const all = Buffer.byteLength(json);
+  if (!MEDIA_HINT.test(json)) return { text: all, count: 0, bytes: 0 };
+  let count = 0;
+  const strip = (x, depth) => {
+    if (!x || typeof x !== 'object' || depth > 40) return x;
+    if (Array.isArray(x)) return x.map((y) => strip(y, depth + 1));
+    const src = x.source;
+    if (MEDIA_TYPES.has(x.type) && src && typeof src === 'object' && !Array.isArray(src) && src.type !== 'text' && src.type !== 'content') {
+      count++;
+      return typeof src.data === 'string' ? { ...x, source: { ...src, data: '' } } : x;
+    }
+    const o = {};
+    for (const [k, y] of Object.entries(x)) o[k] = strip(y, depth + 1);
+    return o;
+  };
+  const text = B(strip(v, 0));
+  return { text, count, bytes: all - text };
+}
+/**
+ * Sizes of a single request, by part. Structural bytes (keys, settings, metadata) go into "other".
+ * Media payloads go into sent.media, in no text part. Unknown blocks count in their message's part.
+ */
 function computeParts(q, fileBytes, resp) {
   // system: the request's system field; systemMsgs: "system" role messages (added mid-thread, e.g. tools that became available)
-  const s = { tools: 0, system: 0, systemMsgs: 0, history: 0, toolResults: 0, other: 0, total: 0 };
+  const s = { tools: 0, system: 0, systemMsgs: 0, history: 0, toolResults: 0, other: 0, total: 0, media: { count: 0, bytes: 0 } };
+  const add = (k, v) => { const x = splitMedia(v); s[k] += x.text; s.media.count += x.count; s.media.bytes += x.bytes; return x.text; };
+  // toolDefs, in order: top-level tools, then tool_addition / tool_removal blocks (applied by applyTools)
   const toolDefs = [];
   let replaces = false;
-  if (Array.isArray(q.tools)) { replaces = true; for (const t of q.tools) { const n = B(t); s.tools += n; toolDefs.push({ name: toolName(t), bytes: n }); } }
-  if (q.system !== undefined) s.system += B(q.system);
+  if (Array.isArray(q.tools)) { replaces = true; for (const t of q.tools) toolDefs.push({ name: toolName(t), bytes: add('tools', t) }); }
+  if (q.system !== undefined) add('system', q.system);
+  // system bytes without the billing header block: what a continuation adds to the thread's system prompt
+  const sysBlocks = Array.isArray(q.system) ? q.system : null;
+  const systemNoHeader = q.system === undefined ? 0
+    : typeof q.system === 'string' ? (isHeader(q.system) ? 0 : s.system)
+    : sysBlocks && sysBlocks.some(isHeaderBlock) ? (sysBlocks.some((b) => !isHeaderBlock(b)) ? splitMedia(sysBlocks.filter((b) => !isHeaderBlock(b))).text : 0)
+    : s.system;
   for (const m of Array.isArray(q.messages) ? q.messages : []) {
     if (!m || typeof m !== 'object') continue;
     const sys = m.role === 'system';
     if (typeof m.content === 'string') { s[sys ? 'systemMsgs' : 'history'] += B(m.content); continue; }
     for (const b of blocksOf(m)) {
-      const n = B(b);
-      if (b.type === 'tool_addition') { s.tools += n; toolDefs.push({ name: toolName(toolDefOf(b)), bytes: n, added: true }); }
-      else if (b.type === 'tool_result') s.toolResults += n;
-      else s[sys ? 'systemMsgs' : 'history'] += n;
+      if (b.type === 'tool_addition') toolDefs.push({ name: toolName(toolDefOf(b)), bytes: add('tools', b), added: true });
+      else if (b.type === 'tool_result') add('toolResults', b);
+      else {
+        // tool_removal: its bytes stay in the message's part; the tool leaves the effective set
+        if (b.type === 'tool_removal') toolDefs.push({ name: toolName(toolDefOf(b)), bytes: 0, removed: true });
+        add(sys ? 'systemMsgs' : 'history', b);
+      }
     }
   }
   const measured = s.tools + s.system + s.systemMsgs + s.history + s.toolResults;
-  s.other = Math.max(0, (fileBytes || 0) - measured);
+  s.other = Math.max(0, (fileBytes || 0) - measured - s.media.bytes);
   s.total = measured + s.other;
   const th = q.thread && typeof q.thread === 'object' ? q.thread : null;
   return {
-    sent: s, toolDefs, replaces, threaded: !!th,
+    v: PARTS_VERSION, sent: s, toolDefs, replaces, threaded: !!th, systemNoHeader,
     prev: th && th.type === 'continue' && typeof th.previous_message_id === 'string' ? th.previous_message_id : null,
     respBytes: resp ? B(resp.content) : 0, usage: usageOf(resp), stop_reason: (resp && resp.stop_reason) || null, model: q.model || null,
   };
 }
-/** A record's parts; records written before the systemMsgs split are recomputed from the rebuilt request. */
+/** A record's parts; records written with another parts shape are recomputed from the rebuilt request. */
 async function recordParts(f) {
   const p = f.parts;
-  if (p && p.sent && 'systemMsgs' in p.sent) return p;
+  if (p && p.v === PARTS_VERSION && p.sent) return p;
+  // a record compacted before parts v2 that dropped messages cannot be recomputed: the dropped history is gone.
+  // Keep its stored sizes and say that media and the billing header were not measured.
+  if (p && p.sent && f.request && f.request.keptAllMessages === false) {
+    return { ...p, v: PARTS_VERSION, legacy: true, systemNoHeader: p.systemNoHeader != null ? p.systemNoHeader : p.sent.system || 0, sent: { ...p.sent, media: p.sent.media || { count: 0, bytes: 0, unmeasured: true } } };
+  }
   return computeParts(await fromRecord(f), p && p.sent ? p.sent.total : 0, f.response || null);
 }
 const partsCache = new Map(); // request_id -> parts
@@ -242,11 +295,15 @@ async function partsOf(e) {
   if (partsCache.size > 20000) partsCache.delete(partsCache.keys().next().value);
   return p;
 }
-function mergeTools(base, own, replaces) {
-  const m = new Map();
-  if (!replaces) for (const t of base || []) m.set(t.name, t);
-  for (const t of own) { m.delete(t.name); m.set(t.name, t); }
-  return [...m.values()];
+/** Effective tool set: base (unless the request re-sends tools), then the request's tools, additions and removals in order. */
+function applyTools(base, defs, replaces) {
+  let list = replaces ? [] : (base || []).slice();
+  for (const d of defs) {
+    if (d.removed) list = list.filter((t) => t.name !== d.name);
+    else if (d.added) { list = list.filter((t) => t.name !== d.name); list.push(d); }
+    else list.push(d);
+  }
+  return list;
 }
 /** Walks back up the thread to an already computed request or to the start of the thread. */
 async function walkBack(e, memo) {
@@ -274,14 +331,21 @@ async function effectiveOf(e) {
   let base = b0;
   for (let i = stack.length - 1; i >= 0; i--) {
     const [x, p] = stack[i];
-    const sizes = { ...p.sent };
-    let tools = p.toolDefs, chain = 1, complete = !(i === stack.length - 1 && broken);
-    if (base && p.prev) {
-      for (const k of PARTS) sizes[k] += base.sizes[k];
+    const own = p.sent.media || { count: 0, bytes: 0 };
+    const sizes = { ...p.sent, media: { count: own.count, bytes: own.bytes } };
+    const linked = !!(base && p.prev);
+    let chain = 1, complete = !(i === stack.length - 1 && broken);
+    if (linked) {
+      // the continuation's billing header is not added again: the start of the thread already carries one
+      sizes.system = base.sizes.system + p.systemNoHeader;
+      for (const k of ['systemMsgs', 'history', 'toolResults']) sizes[k] += base.sizes[k];
       sizes.history += base.respBytes;
-      tools = mergeTools(base.toolSizes, p.toolDefs, p.replaces);
+      sizes.media.count += base.sizes.media.count; sizes.media.bytes += base.sizes.media.bytes;
       chain = base.chain + 1; complete = base.complete;
     }
+    const tools = linked ? applyTools(base.toolSizes, p.toolDefs, p.replaces) : applyTools([], p.toolDefs, true);
+    // tools part = the effective set (re-sent tools replace, removed tools leave), consistent with toolSizes
+    if (linked || p.toolDefs.some((d) => d.added || d.removed)) sizes.tools = tools.reduce((n, t) => n + t.bytes, 0);
     sizes.total = PARTS.reduce((n, k) => n + sizes[k], 0) + sizes.other;
     const eff = { sizes, toolSizes: tools.map((t) => ({ name: t.name, bytes: t.bytes })), respBytes: p.respBytes, chain, complete };
     effCache.set(x.request_id, eff);
@@ -396,29 +460,31 @@ async function contextChain(e) {
     if (seen.has(cur.request_id)) break;
     seen.add(cur.request_id);
     const x = await loadEntry(cur);
-    const sys = [], tools = [];
+    const sys = [], ops = [];
     const sb = Array.isArray(x.q.system) ? x.q.system : typeof x.q.system === 'string' ? [{ type: 'text', text: x.q.system }] : [];
     for (const b of sb) if (b && typeof b.text === 'string') sys.push({ text: b.text, from: 'system', header: isHeader(b.text) });
     for (const m of Array.isArray(x.q.messages) ? x.q.messages : []) {
       if (!m || typeof m !== 'object') continue;
       for (const b of blocksOf(m)) {
-        if (b.type === 'tool_addition') { const d = toolDefOf(b); if (d) tools.push({ name: toolName(d), def: d, added: true, by: cur.request_id }); }
+        if (b.type === 'tool_addition') { const d = toolDefOf(b); if (d) ops.push({ name: toolName(d), def: d, added: true, by: cur.request_id }); }
+        else if (b.type === 'tool_removal') { const d = toolDefOf(b); if (d) ops.push({ name: toolName(d), removed: true }); }
         else if (m.role === 'system' && b.type === 'text' && typeof b.text === 'string') sys.push({ text: b.text, from: 'message', header: false });
       }
     }
     const base0 = Array.isArray(x.q.tools) ? x.q.tools.filter((t) => t && typeof t === 'object').map((t) => ({ name: toolName(t), def: t, added: false, by: cur.request_id })) : null;
     const th = x.q.thread && typeof x.q.thread === 'object' ? x.q.thread : null;
     const prevId = th && th.type === 'continue' ? th.previous_message_id : null;
-    stack.push({ id: cur.request_id, sys, tools, base0, prevId });
+    stack.push({ id: cur.request_id, sys, ops, base0, prevId });
     if (!prevId) break;
     cur = idx.byMsg.get(prevId) || null;
   }
   for (let i = stack.length - 1; i >= 0; i--) {
     const s = stack[i];
-    const sys = (base && s.prevId ? base.sys : []).concat(s.sys);
+    // a continuation's billing header is not added to the thread's system prompt again
+    const sys = base && s.prevId ? base.sys.concat(s.sys.filter((b) => !b.header)) : s.sys;
     const m = new Map();
     if (!s.base0 && base && s.prevId) for (const t of base.tools) m.set(t.name, t);
-    for (const t of (s.base0 || []).concat(s.tools)) { m.delete(t.name); m.set(t.name, t); }
+    for (const t of (s.base0 || []).concat(s.ops)) { m.delete(t.name); if (!t.removed) m.set(t.name, t); }
     const rec = { sys, tools: [...m.values()] };
     ctxCache.set(s.id, rec);
     while (ctxCache.size > 300) ctxCache.delete(ctxCache.keys().next().value);
@@ -460,7 +526,7 @@ async function sentContentOf(e, x, p) {
   const q = x.q;
   const sb = Array.isArray(q.system) ? q.system : typeof q.system === 'string' ? [{ type: 'text', text: q.system }] : [];
   const system = sb.filter((b) => b && typeof b.text === 'string' && !isHeader(b.text) && b.text.trim()).map((b) => b.text).join('\n\n');
-  const tools = Array.isArray(q.tools) ? q.tools.filter((t) => t && typeof t === 'object').map((t) => ({ name: toolName(t), text: toolText(t), bytes: B(t) })) : null;
+  const tools = Array.isArray(q.tools) ? q.tools.filter((t) => t && typeof t === 'object').map((t) => ({ name: toolName(t), text: toolText(t), bytes: splitMedia(t).text })) : null;
   // calls behind tool_result blocks (name, input): in this request, or in the response it continues
   const names = new Map();
   const note = (blocks) => { for (const b of blocks || []) if (b && b.type === 'tool_use' && b.id) names.set(b.id, b); };
@@ -470,18 +536,22 @@ async function sentContentOf(e, x, p) {
   for (const m of Array.isArray(q.messages) ? q.messages : []) {
     if (!m || typeof m !== 'object') continue;
     const blocks = blocksOf(m).map((b) => {
-      const bytes = B(b.__str ? b.text : b);
+      // bytes: text bytes, media payload excluded; media: { count, bytes } when the block carries images or documents
+      const sm = splitMedia(b.__str ? b.text : b);
+      const bytes = sm.text;
+      const media = sm.count ? { media: { count: sm.count, bytes: sm.bytes } } : null;
       if (b.type === 'text') return { type: 'text', text: b.text || '', bytes };
-      if (b.type === 'tool_result') { const u = names.get(b.tool_use_id); return { type: 'tool_result', name: u ? u.name : null, input: u && u.input, text: resultText(b.content), error: !!b.is_error, bytes }; }
+      if (b.type === 'tool_result') { const u = names.get(b.tool_use_id); return { type: 'tool_result', name: u ? u.name : null, input: u && u.input, text: resultText(b.content), error: !!b.is_error, bytes, ...media }; }
       if (b.type === 'tool_use') return { type: 'tool_use', name: b.name, input: b.input, bytes };
       if (b.type === 'thinking') return { type: 'thinking', text: b.thinking && b.thinking !== '<REDACTED>' ? b.thinking : '', bytes };
       if (b.type === 'tool_addition') { const d = toolDefOf(b); return { type: 'tool_addition', name: toolName(d), text: d ? toolText(d) : '', bytes }; }
-      return { type: b.type || '?', bytes };
+      if (b.type === 'tool_removal') { const d = toolDefOf(b); return { type: 'tool_removal', name: toolName(d), bytes }; }
+      return { type: b.type || '?', bytes, ...media };
     });
     messages.push({ role: m.role, blocks });
   }
   const r = x.record && x.record.request;
-  return { system, systemBytes: B(q.system), tools, messages, dropped: r && !r.keptAllMessages ? r.droppedMessages || 0 : 0 };
+  return { system, systemBytes: splitMedia(q.system).text, tools, messages, dropped: r && !r.keptAllMessages ? r.droppedMessages || 0 : 0 };
 }
 async function requestDetail(requestId) {
   const e = entries().byReq.get(requestId);

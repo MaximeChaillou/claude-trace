@@ -181,6 +181,16 @@ Chaque défaut porte un identifiant repris dans le plan.
 - **D25 tranché** : une reprise exacte d'identifiant ou de phrase (chemin recopié) est un vrai lien et conserve `served` ; un seul mot partagé (attribution `token`) ne suffit pas.
 - **D10 plus étroit que décrit** : sur le code initial, la saturation du budget n'écarte la vraie source que si le budget est rempli exactement par des extraits mieux notés (`selectChunks` fait `continue`, pas `break`). L'échec sur la traduction (0 extrait) est, lui, reproduit tel quel.
 
+- **Essai réel du changement 15** (6 décembre, un appel sur Haiku, accord de l'utilisateur) : `claude -p --model haiku --output-format json --safe-mode --tools "" --disallowedTools "mcp__*" --json-schema …` renvoie `subtype: success`, `structured_output` présent, `num_turns: 2`. Le modèle résolu est la clé de `modelUsage` (`claude-haiku-5-5`).
+
+- **Relecture de l'étape 1** (sous-agent indépendant) :
+  - Corrigé : les sources issues des corps de requêtes (prompt système exact, descriptions d'outils) étaient dédoublonnées sur toute la session et devenaient inéligibles après une compaction. Elles le sont maintenant par époque, et la première requête de chaque époque d'une entrée est lue.
+  - Corrigé : une compaction en milieu d'entrée (cas de la seule session compactée, frontière dans l'entrée 16) laissait citer des éléments d'entrées antérieures disparus. Test RV-01.
+  - Corrigé : des corps compactés avant ce changement (format de parts v1, historique tronqué) auraient été recalculés à tort. Ils sont gardés tels quels et marqués `legacy`, médias non mesurés.
+  - D25 resserré : seule une reprise d'identifiant ou une phrase longue (confiance haute) garde `served`.
+  - **D27 partiel, assumé** : les clés de cache gardent l'alias (`haiku`, `opus`), car la lecture doit trouver le fichier avant tout appel et seule la réponse donne le modèle résolu. Le modèle résolu est stocké dans l'entrée et peut être affiché. Une bascule d'alias vers un nouveau modèle réutilise donc les anciens avis, signalés par leur modèle résolu.
+  - Non corrigé, noté : un chemin seul (`foo/bar/baz.ts:12`) fait 5 jetons et 3 mots de contenu, donc il passe la règle de citation du juge ; le résumé de compaction passe devant un résultat identique produit après la frontière dans la même entrée ; `tools/verify.js` contrôle l'éligibilité avec la même fonction `eligible` que le code ; un avis du juge est perdu dès que les extraits qui précèdent la réponse changent (pas de repli).
+
 ## Plan de changements
 
 ### Étape 1 — Corriger ce qui est faux
