@@ -191,6 +191,16 @@ Chaque défaut porte un identifiant repris dans le plan.
   - **D27 partiel, assumé** : les clés de cache gardent l'alias (`haiku`, `opus`), car la lecture doit trouver le fichier avant tout appel et seule la réponse donne le modèle résolu. Le modèle résolu est stocké dans l'entrée et peut être affiché. Une bascule d'alias vers un nouveau modèle réutilise donc les anciens avis, signalés par leur modèle résolu.
   - Non corrigé, noté : un chemin seul (`foo/bar/baz.ts:12`) fait 5 jetons et 3 mots de contenu, donc il passe la règle de citation du juge ; le résumé de compaction passe devant un résultat identique produit après la frontière dans la même entrée ; `tools/verify.js` contrôle l'éligibilité avec la même fonction `eligible` que le code ; un avis du juge est perdu dès que les extraits qui précèdent la réponse changent (pas de repli).
 
+- **D22 surévalué** (mesure de l'étape 2 sur la session encore en cache) : sur les « 17 résultats sur 39 tronqués », seuls 6 résultats sont réellement coupés. Les 11 autres sont des appels dont les **arguments** longs (Write/Edit, coupés à 800 caractères) portent le marqueur que `m-flow3.js` prenait pour une troncature du résultat. Le défaut est réel : sur les 6, 10 identifiants repris par une étape suivante manquaient au résumé (3 résultats), 0 après le changement 12.
+
+- **Changement 15, reste non vérifié** : l'essai réel n'a pas combiné `--safe-mode` avec les autres options que `spawnModel` passe (`--system-prompt`, `--strict-mcp-config`, `--mcp-config`, `--disable-slash-commands`, `--no-session-persistence`). Si l'une est incompatible, l'appel échoue franchement (pas de `structured_output` → erreur), il ne produit pas d'avis faux.
+
+- **Relecture de l'étape 2** (sous-agent indépendant) :
+  - Corrigé : la sélection du juge dédoublonnait les extraits en ignorant tous les nombres ; deux sorties de tests ne différant que par leurs compteurs n'étaient envoyées qu'une fois. Seule la marge de numéros de ligne d'une lecture de fichier est maintenant ignorée. Test RV2-01.
+  - Corrigé (outil d'évaluation) : en-tête `Host` contrôlé ; les cas plantés ne se disent plus « vrais par construction » ; les verdicts remplis par calcul sont exclus de la justesse du modèle.
+  - Noté, non corrigé : si l'appel d'implication échoue, la réponse d'attribution déjà payée n'est pas mise en cache ; dans un « summary », un identifiant d'extrait inventé à côté d'identifiants valides est ignoré sans trace, et `verified` est gardé quand une source secondaire disparaît ; `redundant` calculé peut viser un appel d'une entrée précédente que le modèle n'a pas vu ; les nombres de 3 chiffres comptent comme identifiants pour l'extrait des résultats.
+  - Nouveaux schémas (`chunks` en tableau, schéma d'implication) exécutés seulement sur le stub.
+
 ## Plan de changements
 
 ### Étape 1 — Corriger ce qui est faux

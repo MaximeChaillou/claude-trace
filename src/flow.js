@@ -8,7 +8,10 @@
  *        (taken from attribution; each reuse records its span kinds: phrase, ident or token);
  *      - duplicates: same call, same result, or same file reread with no edit in between;
  *      - retried error: a failed call followed by a new call to the same tool;
- *      - tool loaded by ToolSearch and never called afterwards.
+ *      - tool loaded by ToolSearch and never called afterwards;
+ *      - computed signal per call (s.computed): dead_end_candidate (error, empty result), redundant (same call,
+ *        same result, earlier one still in the context), action (editing tool). resolve compares the model's
+ *        verdict with it: a disagreement is recorded (x.disagree), a missing verdict is filled (x.filled).
  *   2. model analysis of an entry (analyzeTurn), on demand:
  *      for each step, the earlier steps it depends on, with a quote copied from the cited step,
  *      and for each tool result a verdict (served, dead end, no later use, redundant, action).
@@ -20,6 +23,8 @@
  *      and still in the context (compaction, attribution.eligible).
  *      The verdict is checked against the links: "no later use" contradicted by a verified link becomes "served",
  *      "served" with neither a verified link nor an exact reuse of an identifier or phrase becomes "unproven".
+ *      A long tool result is sent as its head plus the lines sharing an identifier with the steps that follow
+ *      (excerpt); the digest item and the resolved step carry excerpt { shown, total, keyLines }.
  *
  *   3. across entries: an entry's analysis receives excerpts from the previous ones still in the context
  *      (entries, final answers, closest tool results) and may cite them; crossResolve restores "served"
@@ -40,7 +45,7 @@ const { runModel, locate } = require('./judge'); /*__FLOW_DEPS__*/
 const { eligible } = require('./attribution'); /*__FLOW_ATTR__*/
 
 const CACHE_DIR = path.join(os.homedir(), '.claude-trace', 'flow');
-const VERSION = 'v5';
+const VERSION = 'v6';  // v6: long results excerpted around later identifiers (change 12)
 const TOTAL = 150000;        // characters sent to the model for one entry
 const RESULT_MAX = 2500;     // excerpt of a tool result
 const RESULT_MIN = 400;
@@ -56,7 +61,191 @@ const clipMid = (s, n) => {
   return s.slice(0, head) + '\n[… ' + (s.length - head - tail) + ' characters omitted …]\n' + s.slice(s.length - tail);
 };
 
+// ---------- identifiers and excerpts of long results (change 12) ----------
+/*
+ * An identifier: a path or a name with _ . / - inside, a camelCase name, a number of 3 digits or more,
+ * a token mixing letters and digits. Language-independent, case-sensitive. A quoted string (or a short
+ * string argument) is also kept whole as a literal when it contains a space or punctuation.
+ */
+const TOKEN = /[\p{L}\p{N}_$](?:[\p{L}\p{N}_$./\\-]*[\p{L}\p{N}_$])?/gu;
+const isIdent = (w) => w.length >= 3 && (
+  /[\p{L}\p{N}][_./\\-][\p{L}\p{N}]/u.test(w) || w.includes('_')
+  || /\p{Ll}\p{Lu}/u.test(w)
+  || /^\d{3,}$/.test(w)
+  || (w.length >= 4 && /\d/.test(w) && /\p{L}/u.test(w)));
+/** An identifier and, for a path, its segments that are identifiers themselves (a basename matches its full path). */
+function variants(w) {
+  if (!isIdent(w)) return [];
+  if (!/[/\\]/.test(w)) return [w];
+  return [w].concat(w.split(/[/\\]+/).filter(isIdent));
+}
+function identsOf(text, into) {
+  const set = into || new Set();
+  for (const w of str(text).match(TOKEN) || []) for (const v of variants(w)) set.add(v);
+  return set;
+}
+const QUOTED = /"([^"\n]{4,120})"|'([^'\n]{4,120})'|`([^`\n]{4,120})`/g;
+const isLiteral = (q) => q.length >= 6 && q.length <= 120 && !q.includes('\n') && /[\s:=(),;]/.test(q) && /\p{L}/u.test(q);
+/** Identifiers and literals a step shows: for a call its arguments (string values), for a text its words and quoted strings. */
+function stepTerms(s) {
+  const ids = new Set(), lits = new Set();
+  const addText = (t) => {
+    identsOf(t, ids);
+    for (const m of str(t).matchAll(QUOTED)) { const q = (m[1] || m[2] || m[3]).trim(); identsOf(q, ids); if (isLiteral(q)) lits.add(q); }
+  };
+  if (s.kind === 'tool') {
+    (function walk(v, depth) {
+      if (depth > 6 || v == null) return;
+      if (typeof v === 'string') { addText(v); if (isLiteral(v.trim())) lits.add(v.trim()); }
+      else if (typeof v === 'number') { if (Number.isInteger(v) && Math.abs(v) >= 100) ids.add(String(v)); }
+      else if (Array.isArray(v)) v.forEach((x) => walk(x, depth + 1));
+      else if (typeof v === 'object') Object.values(v).forEach((x) => walk(x, depth + 1));
+    })(s.input, 0);
+  } else if (s.kind === 'text' || s.kind === 'thinking') addText(s.text);
+  return { ids, lits };
+}
+/**
+ * For each step index, what the steps after it use: last[i](term) is true when a step after i shows the term.
+ * Built once per sequence: each term remembers the last index where it appears.
+ */
+function laterTerms(steps) {
+  const lastId = new Map(), lastLit = new Map();
+  steps.forEach((s, i) => {
+    const { ids, lits } = stepTerms(s);
+    for (const w of ids) lastId.set(w, i);
+    for (const q of lits) lastLit.set(q, i);
+  });
+  return (i) => ({ id: (w) => (lastId.get(w) ?? -1) > i, lits: [...lastLit].filter(([, j]) => j > i).map(([q]) => q) });
+}
+const PIECE = 300;  // a long line is cut into pieces of about this size for selection
+const MARK = 32;    // room taken by a "[… N characters omitted …]" marker
+/** Pieces of a text: [start, end) ranges, one per line, long lines split near a space. */
+function pieces(s) {
+  const out = [];
+  let i = 0;
+  while (i < s.length) {
+    const nl = s.indexOf('\n', i);
+    const end = nl < 0 ? s.length : nl + 1;
+    let a = i;
+    while (end - a > PIECE) {
+      let cut = s.lastIndexOf(' ', a + PIECE);
+      if (cut <= a + PIECE / 2) cut = a + PIECE;
+      out.push([a, cut]);
+      a = cut;
+    }
+    out.push([a, end]);
+    i = end;
+  }
+  return out;
+}
+/**
+ * Excerpt of a long text within n characters: the head and a short tail, then the lines that share an identifier
+ * (or a literal) with the later steps (later): first one line per identifier, the rarest first, then the other
+ * matching lines in order; the room left extends the head.
+ * Cuts are marked "[… N characters omitted …]". Returns { text, cut, keyLines } (keyLines: lines added for
+ * their identifiers).
+ */
+function excerpt(full, n, later) {
+  const s = str(full);
+  if (s.length <= n) return { text: s, cut: false, keyLines: 0 };
+  if (n < PIECE) return { text: clipMid(s, n), cut: true, keyLines: 0 };
+  const P = pieces(s);
+  const take = new Array(P.length).fill(false);
+  const len = (k) => P[k][1] - P[k][0];
+  let used = 0, h = 0;
+  const headMax = Math.round(n * 0.4), tailMax = Math.round(n * 0.1);
+  while (h < P.length && (h === 0 || used + len(h) <= headMax)) { take[h] = true; used += len(h); h++; }
+  let t = P.length - 1, tailUsed = 0;
+  const tailFrom = () => { while (t > h && tailUsed + len(t) <= tailMax) { take[t] = true; tailUsed += len(t); t--; } };
+  tailFrom();
+  used += tailUsed + MARK;
+  let keyLines = 0;
+  if (later) {
+    // terms (later identifiers, literals) of each piece
+    const termsOf = (k) => {
+      const line = s.slice(P[k][0], P[k][1]), out = new Set();
+      for (const w of line.match(TOKEN) || []) for (const v of variants(w)) if (later.id(v)) out.add(v);
+      for (const q of later.lits) if (line.includes(q)) out.add('\u0001' + q);
+      return out;
+    };
+    const covered = new Set(), cand = [], where = new Map();
+    for (let k = 0; k < P.length; k++) {
+      const T = termsOf(k);
+      if (!T.size) continue;
+      if (take[k]) { T.forEach((w) => covered.add(w)); continue; }
+      cand.push(k);
+      for (const w of T) { if (!where.has(w)) where.set(w, []); where.get(w).push(k); }
+    }
+    const add = (k) => {
+      const cost = len(k) + (take[k - 1] ? 0 : MARK); // a new cut costs its marker
+      if (take[k] || used + cost > n) return false;
+      take[k] = true; used += cost; keyLines++;
+      termsOf(k).forEach((w) => covered.add(w));
+      return true;
+    };
+    // first every term once, the rarest first (a path repeated on 40 lines must not crowd out the rest)...
+    for (const [w, ks] of [...where].sort((a, b) => a[1].length - b[1].length)) {
+      if (covered.has(w)) continue;
+      for (const k of ks) if (add(k)) break;
+    }
+    // ...then the other matching lines in order, while room is left
+    for (const k of cand) add(k);
+  }
+  // room left: extend the head
+  for (let k = h; k <= t && used < n; k++) {
+    if (take[k]) continue;
+    if (used + len(k) > n) break;
+    take[k] = true; used += len(k);
+  }
+  let text = '', k = 0;
+  while (k < P.length) {
+    if (take[k]) { text += s.slice(P[k][0], P[k][1]); k++; continue; }
+    const a = P[k][0];
+    while (k < P.length && !take[k]) k++;
+    const b = k < P.length ? P[k][0] : s.length;
+    text += (text.endsWith('\n') || !text ? '' : '\n') + '[… ' + (b - a) + ' characters omitted …]\n';
+  }
+  return { text, cut: true, keyLines };
+}
+
 // ---------- 1. exact computation ----------
+
+/*
+ * Retry (D29): a failed call is retried by a later call to the same tool among the next `window` calls of
+ * the same entry. One definition for the links (window 3) and, later, the dashboard (stats.js today looks at
+ * the next call only: window 1).
+ *   retryOf(calls, i, window) -> the call that retries calls[i], or null (calls: one entry's tool calls, in order)
+ *   retries(calls, window)    -> [{ failed, by }]
+ */
+const RETRY_WINDOW = 3;
+function retryOf(calls, i, window = RETRY_WINDOW) {
+  const s = calls[i];
+  if (!s || !s.isError) return null;
+  return calls.slice(i + 1, i + 1 + window).find((x) => x.name === s.name) || null;
+}
+function retries(calls, window = RETRY_WINDOW) {
+  const out = [];
+  calls.forEach((s, i) => { const by = retryOf(calls, i, window); if (by) out.push({ failed: s, by }); });
+  return out;
+}
+
+/*
+ * Signals computed without a model on a tool step (change 13), checked against the model's verdict in resolve:
+ *   dead_end_candidate: the call failed or returned nothing;
+ *   redundant: same tool, same input, same result as an earlier call still in the context (set in staticLinks);
+ *   action: an editing tool (Edit, MultiEdit, Write, NotebookEdit).
+ */
+const EMPTY_RESULT = /^(?:No matches found|No files found)$/;
+function computedSignal(s) {
+  if (s.kind !== 'tool' || s.result == null) return null;
+  const r = Array.isArray(s.result) && !s.result.length ? '' : str(s.result).trim();
+  if (s.isError || r === '' || EMPTY_RESULT.test(r)) return 'dead_end_candidate';
+  if (EDIT_TOOLS.has(s.name)) return 'action';
+  return null;
+}
+// model verdicts that agree with each computed signal
+const AGREES = { dead_end_candidate: ['dead_end', 'no_later_use'], redundant: ['redundant'], action: ['action'] };
+const FILL = { dead_end_candidate: 'dead_end', redundant: 'redundant', action: 'action' };
 
 function staticLinks(turns, sources) {
   const all = [];
@@ -84,15 +273,20 @@ function staticLinks(turns, sources) {
     if (uses.size) s.exactUses = [...uses.values()];
   }
 
-  // duplicates, rereads, retried errors
-  const seen = new Map(), reads = new Map(), editGen = new Map();
+  // duplicates, rereads, retried errors; computed signals (change 13)
+  const seen = new Map(), reads = new Map(), editGen = new Map(), same = new Map();
   const tools = all.filter((x) => x.s.kind === 'tool');
-  tools.forEach(({ t, s }, i) => {
+  tools.forEach(({ s }) => {
     const input = s.input || {};
     const fp = typeof input.file_path === 'string' ? input.file_path : typeof input.notebook_path === 'string' ? input.notebook_path : null;
     if (EDIT_TOOLS.has(s.name) && fp) editGen.set(fp, (editGen.get(fp) || 0) + 1);
+    delete s.computed; delete s.computedOf;
     if (typeof s.result === 'string' && !s.isError) {
       const k = s.name + '\u0000' + JSON.stringify(input) + '\u0000' + hash(s.result);
+      // redundant: the same call already returned the same result, and that result is still in the context
+      const prev = same.get(k);
+      if (prev && inContext({ avail: prev.resultLine || prev.line, epoch: prev.epoch, liveTo: prev.liveTo, permanent: prev.permanent }, { line: s.line, epoch: s.epoch })) { s.computed = 'redundant'; s.computedOf = prev.sid; }
+      else same.set(k, s);
       if (seen.has(k)) flag(s, { type: 'duplicate', of: seen.get(k) });
       else {
         seen.set(k, s.sid);
@@ -104,11 +298,10 @@ function staticLinks(turns, sources) {
         }
       }
     }
-    if (s.isError) {
-      const next = tools.slice(i + 1, i + 4).find((x) => x.t === t && x.s.name === s.name);
-      if (next) flag(s, { type: 'retried', by: next.s.sid });
-    }
+    const c = computedSignal(s);
+    if (c) s.computed = c; // an error, an empty result or an edit takes precedence over a repeat
   });
+  for (const t of turns) for (const { failed, by } of retries(t.steps.filter((s) => s.kind === 'tool'))) flag(failed, { type: 'retried', by: by.sid });
 
   // tools loaded by ToolSearch and never called
   tools.forEach(({ s }, i) => {
@@ -167,6 +360,7 @@ const SYSTEM = [
   'Goal: link each step to the earlier steps it depends on, and say for each tool result whether a later step used it.',
   'A "Previous entries" section may give excerpts of what happened earlier in the session (entries, results, answers): these items may be cited in uses, but are not to be processed.',
   'Context items (CONTEXT) may be cited in uses, but are not to be processed and get no verdict.',
+  'Long tool results are excerpted: their start, then the lines that share a name, path or number with later steps; "[… N characters omitted …]" marks each cut.',
   '',
   'For each step listed in "Steps to process", give:',
   '- uses: the earlier steps (including P, the entry or brief, context items and items from previous entries) it depends on. kind: arguments (its arguments come from there: path, name, value), decision (what prompted this step), content (information carried into a text or the answer), verification (it checks what the cited step claimed or changed). For each link, quote is a passage copied EXACTLY, character for character, from the CITED step (not the current step); for a tool call, quote its result, not its arguments. Never paraphrase the quote. Cite only earlier steps: a call cannot depend on the result of a call issued at the same time. A link exists only if there is a real dependency: do not link a step to everything before it.',
@@ -203,17 +397,21 @@ function digestSteps(steps, prompt, idOf) {
   const results = steps.filter((s) => s.kind === 'tool' && s.result != null).length || 1;
   const other = steps.reduce((n, s) => n + (s.kind === 'tool' ? Math.min(800, str(s.input).length) : Math.min(1500, str(s.text).length)), 0);
   const cap = Math.max(RESULT_MIN, Math.min(RESULT_MAX, Math.floor((TOTAL - other) / results)));
-  for (const s of steps) {
+  const later = laterTerms(steps);
+  steps.forEach((s, i) => {
     const id = idOf(s);
-    if (id == null) continue;
+    if (id == null) return;
     const base = { id, sid: s.sid, uid: s.uid, kind: s.kind, msg: s.msg || null, line: s.line, avail: s.line, ...life(s) };
     let it;
     if (s.kind === 'tool') {
       const name = s.cat === 'mcp' ? 'MCP ' + s.server + ' · ' + s.tool : s.name;
       const full = s.result == null ? null : str(s.result);
-      const res = full == null ? '(no result recorded)' : clipMid(full, cap);
+      // a long result: its head, then the lines sharing an identifier with the steps that follow (change 12)
+      const ex = full == null ? null : excerpt(full, cap, later(i));
+      const res = ex ? ex.text : '(no result recorded)';
       const head = 'CALL ' + name + (s.isError ? ' (ERROR)' : '');
-      it = { ...base, avail: s.resultLine || s.line, head, body: 'arguments: ' + clipMid(s.input, 800) + '\nresult (' + str(s.result).length + ' characters):\n' + res, full, verdict: s.result != null, process: true, h: hash(head + '\u0000' + str(s.input) + '\u0000' + (full == null ? '\u0001' : full)) };
+      it = { ...base, avail: s.resultLine || s.line, head, body: 'arguments: ' + clipMid(s.input, 800) + '\nresult (' + str(s.result).length + ' characters' + (ex && ex.cut ? ', excerpt' : '') + '):\n' + res, full, verdict: s.result != null, process: true, h: hash(head + '\u0000' + str(s.input) + '\u0000' + (full == null ? '\u0001' : full)) };
+      if (ex && ex.cut) it.excerpt = { shown: ex.text.length, total: full.length, keyLines: ex.keyLines };
     } else if (s.kind === 'thinking') {
       it = { ...base, head: 'THINKING', body: str(s.text) ? clipMid(s.text, 1500) : '(content not recorded)', full: str(s.text), verdict: false, process: true };
     } else if (s.kind === 'text') {
@@ -224,7 +422,7 @@ function digestSteps(steps, prompt, idOf) {
     }
     if (!it.h) it.h = hash(it.head + '\u0000' + it.full);
     items.push(it);
-  }
+  });
   return items;
 }
 const digestTurn = (turn) => digestSteps(turn.steps, turn.prompt ? { text: turn.prompt.text, sid: 'P', uid: turn.prompt.uid, head: 'USER ENTRY', line: turn.prompt.line, epoch: turn.prompt.epoch, liveTo: turn.prompt.liveTo } : null, (s) => (typeof s.sid === 'number' ? 'E' + s.sid : null));
@@ -261,6 +459,15 @@ function priorItems(turns, turn) {
   const want = new Set();
   for (const s of turn.steps) if (s.kind !== 'log') for (const w of words(s.kind === 'tool' ? str(s.input) : s.text)) want.add(w);
   if (turn.prompt) for (const w of words(turn.prompt.text)) want.add(w);
+  // identifiers the analyzed entry uses: an earlier long result is excerpted around them (change 12)
+  const ids = new Set(), lits = new Set();
+  for (const s of (turn.prompt ? [{ kind: 'text', text: turn.prompt.text }] : []).concat(turn.steps)) {
+    if (s.kind === 'log') continue;
+    const x = stepTerms(s);
+    x.ids.forEach((w) => ids.add(w));
+    x.lits.forEach((q) => lits.add(q));
+  }
+  const usedHere = { id: (w) => ids.has(w), lits: [...lits] };
   const cands = [];
   for (const t of before) {
     if (t.prompt && inContext(life(t.prompt, t.prompt.line), T)) {
@@ -275,10 +482,11 @@ function priorItems(turns, turn) {
       } else if (s.kind === 'tool' && typeof s.result === 'string' && !s.isError && s.result.length > 40) {
         if (!inContext(life(s, s.resultLine || s.line), T)) continue;
         const name = s.cat === 'mcp' ? 'MCP ' + s.server + ' · ' + s.tool : s.name;
-        const body = 'arguments: ' + clipMid(s.input, 300) + '\nresult: ' + clipMid(s.result, 700);
+        const ex = excerpt(s.result, 700, usedHere);
+        const body = 'arguments: ' + clipMid(s.input, 300) + '\nresult' + (ex.cut ? ' (excerpt)' : '') + ': ' + ex.text;
         let score = 0;
         for (const w of words(str(s.input) + ' ' + s.result)) if (want.has(w)) score++;
-        cands.push({ id: 'E' + s.sid, sid: s.sid, ...life(s, s.resultLine || s.line), kind: 'tool', head: 'CALL ' + name + ' (entry ' + t.index + ')', body, full: s.result, score, order: s.line || 0 });
+        cands.push({ id: 'E' + s.sid, sid: s.sid, ...life(s, s.resultLine || s.line), kind: 'tool', head: 'CALL ' + name + ' (entry ' + t.index + ')', body, full: s.result, score, order: s.line || 0, ...(ex.cut ? { excerpt: { shown: ex.text.length, total: s.result.length, keyLines: ex.keyLines } } : {}) });
       }
     }
   }
@@ -369,7 +577,7 @@ function fromRaw(raw, items, prior, steps) {
     });
   }
   const missing = items.filter((x) => x.process && !ok(uidOfItem(x))).length;
-  return { model: raw.model, at: raw.at, cost: raw.cost, items: items.length, missing, steps: resolve(items, data, steps, prior) };
+  return finish({ model: raw.model, at: raw.at, cost: raw.cost, items: items.length, missing, steps: resolve(items, data, steps, prior) }, items, prior);
 }
 /** The cache keeps the model's raw answer: verification (resolve) is redone on every read. */
 function readFlow(chatKey, turn, model, turns) {
@@ -391,13 +599,15 @@ const plural = (n, w) => n + ' ' + w + (n > 1 ? 's' : '');
 
 /**
  * Checks the model's answer against the steps: verified quotes, verdicts consistent with the links.
- * Output, by sid: { uses: [{ sid, kind, quote, conf, prior }], verdict, modelVerdict, why, sameAs, corrected?, doubt? };
+ * Output, by sid: { uses: [{ sid, kind, quote, conf, prior }], verdict, modelVerdict, why, sameAs, corrected?, doubt?,
+ * computed? (signal of the call), disagree? ('computed: <signal>'), filled? (verdict taken from the signal) };
  * a context item: { uses: [], verdict: null, assessable: false }.
  */
 function resolve(items, data, stepList, prior) {
   const all = (prior || []).concat(items);
   const pos = new Map(all.map((x, i) => [x.id, i]));
   const byId = new Map(all.map((x) => [x.id, x]));
+  const itemIdOf = new Map(items.map((x) => [x.sid, x.id]));
   const out = new Map();
   const outgoing = new Map(); // sid -> { n: verified links leaving it, high: how many of them exact }
   // a source is usable if listed before, available before the citing step was issued (a call's result line:
@@ -465,8 +675,46 @@ function resolve(items, data, stepList, prior) {
       if (prev) x.sameAs = prev.sid;
       else { x.verdict = 'unproven'; x.corrected = 'original step not found'; }
     }
+    // computed signals (change 13): recorded beside the model's verdict, never silently overwriting it
+    const c = s && s.kind === 'tool' ? s.computed || computedSignal(s) : null;
+    if (!c) continue;
+    x.computed = c;
+    if (x.modelVerdict == null) {
+      // the model gave no verdict: the computed one stands in, marked as such
+      const it = byId.get(itemIdOf.get(sid));
+      if (it && it.verdict && x.verdict == null) {
+        x.verdict = FILL[c];
+        x.filled = 'computed: ' + c;
+        if (c === 'redundant' && x.sameAs == null && s.computedOf != null) x.sameAs = s.computedOf;
+      }
+    } else if (!AGREES[c].includes(x.modelVerdict) && !(c === 'dead_end_candidate' && x.modelVerdict === 'served' && n)) {
+      // a failed call whose message a later step verifiably quotes did serve
+      x.disagree = 'computed: ' + c;
+    } else if (c === 'redundant' && x.sameAs == null && s.computedOf != null) x.sameAs = s.computedOf;
   }
   return Object.fromEntries(out);
+}
+
+/**
+ * Counters for the page: results excerpted in the digest (and lines added for their identifiers), prior
+ * excerpts cut, model verdicts that disagree with a computed signal, verdicts filled from one.
+ */
+function checksOf(items, prior, steps) {
+  const c = { excerpted: 0, keyLines: 0, priorExcerpted: 0, disagree: 0, filled: 0 };
+  for (const x of items) if (x.excerpt) { c.excerpted++; c.keyLines += x.excerpt.keyLines; }
+  for (const x of prior || []) if (x.excerpt) c.priorExcerpted++;
+  for (const sid in steps) { if (steps[sid].disagree) c.disagree++; if (steps[sid].filled) c.filled++; }
+  return c;
+}
+/** Per step: how its result was excerpted in the digest ({ shown, total, keyLines }), for the page. */
+function withExcerpts(items, steps) {
+  for (const x of items) if (x.excerpt && steps[x.sid]) steps[x.sid].excerpt = x.excerpt;
+  return steps;
+}
+function finish(o, items, prior) {
+  withExcerpts(items, o.steps);
+  o.checks = checksOf(items, prior, o.steps);
+  return o;
 }
 
 /**
@@ -508,10 +756,10 @@ async function analyzeTurn(chatKey, turn, opts) {
   const turns = (opts && opts.turns) || [];
   if (!(opts && opts.force)) { const c = readFlow(chatKey, turn, model, turns); if (c && !c.missing) return c; }
   const items = digestTurn(turn), prior = priorItems(turns, turn);
-  if (!items.some((x) => x.process)) return { model, at: new Date().toISOString(), cost: null, missing: 0, steps: resolve(items, { steps: [] }, turn.steps, prior) };
+  if (!items.some((x) => x.process)) return finish({ model, at: new Date().toISOString(), cost: null, missing: 0, steps: resolve(items, { steps: [] }, turn.steps, prior) }, items, prior);
   const res = await callModel(items, prior, model);
   const at = writeRaw(turnKeys(chatKey, turn, model, items, prior), res, items, prior);
-  return { model: res.model, at, cost: res.cost, items: items.length, missing: 0, steps: resolve(items, res.data, turn.steps, prior) };
+  return finish({ model: res.model, at, cost: res.cost, items: items.length, missing: 0, steps: resolve(items, res.data, turn.steps, prior) }, items, prior);
 }
 
 /** Analyzes a sub-agent's transcript (step: the call that launched it, with step.subagent). */
@@ -519,10 +767,10 @@ async function analyzeSub(chatKey, step, opts) {
   const model = (opts && opts.model) || 'opus';
   if (!(opts && opts.force)) { const c = readSubFlow(chatKey, step, model); if (c && !c.missing) return c; }
   const items = digestSub(step.subagent);
-  if (!items.some((x) => x.process)) return { model, at: new Date().toISOString(), cost: null, missing: 0, steps: resolve(items, { steps: [] }, step.subagent.steps, []) };
+  if (!items.some((x) => x.process)) return finish({ model, at: new Date().toISOString(), cost: null, missing: 0, steps: resolve(items, { steps: [] }, step.subagent.steps, []) }, items, []);
   const res = await callModel(items, [], model);
   const at = writeRaw(subKeys(chatKey, step, model, items), res, items, []);
-  return { model: res.model, at, cost: res.cost, items: items.length, missing: 0, steps: resolve(items, res.data, step.subagent.steps, []) };
+  return finish({ model: res.model, at, cost: res.cost, items: items.length, missing: 0, steps: resolve(items, res.data, step.subagent.steps, []) }, items, []);
 }
 
-module.exports = { staticLinks, analyzeTurn, analyzeSub, readFlow, readSubFlow, crossResolve, digestTurn, digestSub, priorItems, resolve };
+module.exports = { staticLinks, analyzeTurn, analyzeSub, readFlow, readSubFlow, crossResolve, digestTurn, digestSub, priorItems, resolve, retryOf, retries, RETRY_WINDOW };
