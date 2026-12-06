@@ -784,7 +784,7 @@ async function loadChat(entry) {
   const fullSources = attribute(b.turns, { keepText: true, extraSources: raw.extra, compactions: b.info.compactions });
   const sources = fullSources.map(({ text, ...rest }) => rest);
   for (const t of b.turns) for (const s of t.steps) {
-    if (s.kind === 'text' && s.final) { const j = readCache(entry.key, s, opt.judgeModel); if (j) s.judge = j; }
+    if (s.kind === 'text' && s.final) { const j = readCache(entry.key, s, opt.judgeModel, fullSources); if (j) s.judge = j; }
   }
   // links between steps: exact computation on every read, model analysis reloaded from its cache
   staticLinks(b.turns, fullSources);

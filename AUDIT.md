@@ -170,6 +170,17 @@ Chaque défaut porte un identifiant repris dans le plan.
 - **Lignes `isMeta`** : aucune n'est un corps de skill.
 - **Biais vers « unproven »** des résultats tronqués : non observé (56 liens vérifiés, 0 non vérifié vers des sources tronquées).
 
+## Constats ajoutés pendant les correctifs
+
+- **Compaction : segment préservé** (mesuré le 6 décembre sur la seule session compactée, ligne 1 575 sur 1 701). `compactMetadata` porte `preservedSegment {headUuid, anchorUuid, tailUuid}` et `preservedMessages {anchorUuid, uuids, allUuids}` : 5 messages d'avant la frontière (lignes 1 553 à 1 557) restent dans le contexte après le résumé. Une source d'avant la frontière reste donc éligible si sa ligne est préservée. Contrat : `liveTo` (server.js, `build`) et `eligible` (attribution.js).
+- **Compaction : contexte réenregistré.** Après la frontière, Claude Code réécrit dans le transcript les pièces jointes permanentes (`instructions`, `skill_listing`, `mcp_instructions_delta`, `deferred_tools_delta`, `agent_listing_delta`, `environment`, `output_style_instructions`, `prompt_snapshot`…) et les fichiers réinjectés (`compact_file_reference`, `file`). L'exception « contexte permanent réinjecté » du changement 2 n'est donc nécessaire que pour les métadonnées Desktop (ligne 0), marquées `permanent`.
+- **Nuance sur « les tours d'avant la frontière ont `parentUuid: null` »** : mesuré, c'est la ligne `compact_boundary` elle-même qui a `parentUuid: null` et `logicalParentUuid` renseigné ; 1 seule ligne sur 1 574 avant la frontière a `parentUuid: null`.
+- **Sous-types `system` sur toutes les sessions présentes** (962 fichiers) : `turn_duration` 457, `away_summary` 166, `api_error` 116, `local_command` 7, `informational` 1, `bridge_status` 1, `compact_boundary` 1. Aucun sous-type inconnu aujourd'hui ; un sous-type inconnu devient une étape de journal marquée `unknown` et comptée.
+
+- **D4 précisé** (toutes les sessions présentes) : les lignes `user` d'un autre agent sont `isMeta` et tombent dans la branche hors entrée : `origin.kind` `peer` 54, `coordinator` 11 et `task-notification` 58 sont affichées « System reminder » ; 110 `task-notification` non méta sont affichées « Local command output ».
+- **D25 tranché** : une reprise exacte d'identifiant ou de phrase (chemin recopié) est un vrai lien et conserve `served` ; un seul mot partagé (attribution `token`) ne suffit pas.
+- **D10 plus étroit que décrit** : sur le code initial, la saturation du budget n'écarte la vraie source que si le budget est rempli exactement par des extraits mieux notés (`selectChunks` fait `continue`, pas `break`). L'échec sur la traduction (0 extrait) est, lui, reproduit tel quel.
+
 ## Plan de changements
 
 ### Étape 1 — Corriger ce qui est faux
