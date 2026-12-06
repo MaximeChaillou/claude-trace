@@ -880,9 +880,11 @@ function decorate(root, spans, focusable) {
   for (const mk of [...root.querySelectorAll('mark.at')]) {
     const sp = spans[+mk.dataset.i];
     const src = srcOf(sp);
-    mk.style.setProperty('--c', CATS[catOf(src.cat)].c);
+    // the cited excerpt contradicts the sentence or is unrelated to it: grey, as in the origin bar
+    const unsup = sp.kind === 'judge' && (sp.entailment === 'contradicts' || sp.entailment === 'unrelated');
+    mk.style.setProperty('--c', unsup ? 'var(--muted)' : srcColor(src));
     mk.classList.add('c-' + sp.conf);
-    if (sp.kind === 'judge') { mk.classList.add('c-judge'); if (sp.src < 0) mk.classList.add('c-own'); }
+    if (sp.kind === 'judge') { mk.classList.add('c-judge'); if (!(sp.src >= 0) || sp.unresolved) mk.classList.add('c-own'); }
     // whitespace or punctuation between two words of the same passage is part of the passage
     const gap = mk.nextSibling, nx = gap && gap.nextSibling;
     if (gap && gap.nodeType === 3 && gap.textContent.length <= 6 && nx && nx.nodeType === 1 && nx.matches('mark.at') && nx.dataset.i === mk.dataset.i) {
@@ -893,8 +895,19 @@ function decorate(root, spans, focusable) {
   if (focusable !== false) for (const mk of root.querySelectorAll('mark.at')) { if (!first.has(mk.dataset.i)) { first.add(mk.dataset.i); mk.tabIndex = 0; } }
   return root;
 }
-const OWN = { cat: 'model', label: 'Model: own knowledge or synthesis', sub: '', turn: null };
-const srcOf = (sp) => (sp.src >= 0 ? state.chat.sources[sp.src] : OWN);
+/** Judge origin 'model': the judge found no source among the excerpts it was shown (N shown, M candidates). */
+const ownLabel = (n, m) => 'No source among the ' + (n != null ? n + ' ' : '') + 'excerpts shown to the judge' + (m != null ? ' (out of ' + m + ' candidates)' : '');
+const OWN = { cat: 'model', label: ownLabel(), sub: '', turn: null };
+// origin 'unknown' (or a cited source gone): never attributed, shown in the neutral grey
+const UNK = { cat: null, c: 'var(--muted)', label: 'Unknown origin', sub: '', turn: null };
+/** Judge span with no source: 'model' only when the judge said so, anything else is unknown. */
+const judgeOrigin = (sp) => (sp.origin ? sp.origin : sp.src >= 0 ? 'context' : 'unknown');
+const srcOf = (sp) => {
+  if (sp.src >= 0 && state.chat.sources[sp.src]) return state.chat.sources[sp.src];
+  if (sp.kind === 'judge' && judgeOrigin(sp) === 'model' && !sp.unresolved) return sp.jn != null || sp.jm != null ? { ...OWN, label: ownLabel(sp.jn, sp.jm) } : OWN;
+  return UNK;
+};
+const srcColor = (S) => S.c || CATS[catOf(S.cat)].c;
 const WORD_RE = /[\p{L}\p{N}_]+/gu;
 /**
  * Merges the exact match and the judge's opinion: the exact match wins where it is reliable,
@@ -911,7 +924,7 @@ function mergedSpans(step) {
     let a = js.s;
     const cut = firm.filter((f) => f.e > js.s && f.s < js.e).sort((x, y) => x.s - y.s);
     for (const f of cut.concat([{ s: js.e, e: js.e }])) {
-      if (f.s > a && /[\p{L}\p{N}]/u.test(step.text.slice(a, f.s))) out.push({ ...js, s: a, e: f.s, ref, by: step.judge.model });
+      if (f.s > a && /[\p{L}\p{N}]/u.test(step.text.slice(a, f.s))) out.push({ ...js, s: a, e: f.s, ref, by: step.judge.model, jn: step.judge.chunks, jm: step.judge.candidates });
       a = Math.max(a, f.e);
     }
   });
@@ -920,7 +933,7 @@ function mergedSpans(step) {
 }
 /** Share of the text (in word characters) going to each origin, by attribution type. */
 function spanStats(text, spans) {
-  const st = { total: 0, exact: {}, judged: {}, own: 0, low: 0, bySrc: {} };
+  const st = { total: 0, exact: {}, judged: {}, own: 0, unk: 0, unsup: 0, low: 0, bySrc: {} };
   const add = (o, k, n) => { o[k] = (o[k] || 0) + n; };
   let i = 0;
   WORD_RE.lastIndex = 0;
@@ -931,7 +944,9 @@ function spanStats(text, spans) {
     while (i < spans.length && spans[i].e <= s) i++;
     const sp = spans[i] && spans[i].s <= s ? spans[i] : null;
     if (!sp) continue;
-    if (sp.kind === 'judge' && sp.src < 0) { st.own += n; continue; }
+    if (sp.kind === 'judge' && (!(sp.src >= 0) || sp.unresolved || !state.chat.sources[sp.src])) { if (judgeOrigin(sp) === 'model' && !sp.unresolved) st.own += n; else st.unk += n; continue; }
+    // the cited excerpt contradicts the sentence or is unrelated to it: not paraphrased from that source
+    if (sp.kind === 'judge' && (sp.entailment === 'contradicts' || sp.entailment === 'unrelated')) { st.unsup += n; continue; }
     if (sp.conf === 'low' && sp.kind !== 'judge') { st.low += n; continue; }
     const S = state.chat.sources[sp.src];
     const key = S.cat === 'mcp' ? 'mcp:' + S.server : catOf(S.cat);
@@ -965,16 +980,39 @@ function sourceName(S) {
 }
 const KIND_TEXT = { phrase: (n) => n + ' identical words in a row', ident: () => 'Identical identifier, path or URL', token: () => 'Distinctive word found in the source' };
 const CONF_TEXT = { high: 'High confidence', medium: 'Medium confidence', low: 'Weak hint' };
-const REL_TEXT = { paraphrase: 'Paraphrase', translation: 'Translation', summary: 'Summary', inference: 'Inferred from the source', knowledge: 'Model\'s own knowledge', framing: 'Transition or formatting' };
+const REL_TEXT = { paraphrase: 'Paraphrase', translation: 'Translation', summary: 'Summary', inference: 'Inferred from the source', knowledge: 'Knowledge', framing: 'Transition or formatting' };
+const FOUND_TEXT = { full: 'Quote found in the cited excerpt.', partial: 'Quote partly found in the cited excerpt.', none: 'Quote not found in the cited excerpt.' };
+const ENT_TEXT = { contradicts: 'the excerpt contradicts the sentence.', unrelated: 'the excerpt is unrelated to the sentence.', partially: 'the excerpt partly supports the sentence.' };
+/** What the judge's quote and the entailment check say about a cited excerpt. */
+function supportText(sp, found) {
+  if (found !== 'full') return FOUND_TEXT[found] || FOUND_TEXT.none;
+  if (sp.verified) return 'Quote present in the cited excerpt.';
+  if (found === 'full' && ENT_TEXT[sp.entailment]) return 'Quote found; ' + ENT_TEXT[sp.entailment];
+  if (found === 'full' && sp.entailment == null) return 'Quote found; support not checked.';
+  return FOUND_TEXT[found] || FOUND_TEXT.none;
+}
 function judgePop(sp, S) {
+  const byKey = new Map(state.chat.sources.map((x, i) => [x.key, i]));
+  // every cited excerpt (up to 3 for a summary), each one clickable
+  const cites = sp.src >= 0 && !sp.unresolved ? (Array.isArray(sp.cites) && sp.cites.length ? sp.cites : [{ so: sp.so, sl: sp.sl, quote: sp.quote, found: sp.located ? 'full' : sp.verified === false && sp.conf !== 'low' ? 'partial' : 'none', idx: sp.src }]) : [];
+  const rows = cites.map((c, k) => {
+    const i = c.idx != null ? c.idx : byKey.get(c.sk);
+    const C = i != null ? state.chat.sources[i] : null;
+    return h('div', null,
+      cites.length > 1 || k ? h('div', { class: 'o', style: '--c:' + (C ? srcColor(C) : 'var(--muted)') }, h('span', { class: 'dot' }), C ? sourceName(C) : UNK.label) : null,
+      c.quote ? h('div', { class: 'q' }, '"' + c.quote + '"') : null,
+      h('div', { class: 'v' }, C ? supportText(sp, c.found) : 'Cited source no longer available.'),
+      C && cites.length > 1 ? h('button', { class: 'link go', type: 'button', onclick: (e) => { e.stopPropagation(); jump(i, c.so, c.sl); } }, 'Open this excerpt') : null);
+  });
   return [
-    h('div', { class: 'o', style: '--c:' + CATS[catOf(S.cat)].c }, h('span', { class: 'dot' }), sp.src >= 0 ? sourceName(S) : S.label),
+    h('div', { class: 'o', style: '--c:' + srcColor(S) }, h('span', { class: 'dot' }), sp.src >= 0 && S !== UNK ? sourceName(S) : S.label),
     S.sub ? h('div', { class: 'w' }, S.sub) : null,
-    h('div', { class: 'd' }, (REL_TEXT[sp.relation] || sp.relation) + ' · ' + CONF_TEXT[sp.conf] + (sp.src >= 0 ? ' · entry ' + S.turn : '')),
-    sp.quote ? h('div', { class: 'q' }, '"' + sp.quote + '"') : null,
-    sp.src >= 0 ? h('div', { class: 'v' }, sp.verified ? 'Quote found in the source.' : sp.verified === false && sp.conf !== 'low' ? 'Quote partly found in the source.' : 'Quote not found in the source: unverified opinion.') : null,
+    // no source: the relation would restate a claim the judge could not support (framing excepted)
+    h('div', { class: 'd' }, [sp.src >= 0 && S !== UNK || sp.relation === 'framing' ? REL_TEXT[sp.relation] || sp.relation : '', CONF_TEXT[sp.conf], sp.src >= 0 && S.turn != null ? 'entry ' + S.turn : ''].filter(Boolean).join(' · ')),
+    sp.unresolved ? h('div', { class: 'v' }, 'Cited source no longer available.') : null,
+    ...rows,
     h('div', { class: 'a' }, 'Opinion of ' + (sp.by || 'the judge') + ', not an exact match.'),
-    sp.src >= 0 ? h('div', { class: 'go' }, 'Click: see the passage in the source') : null].filter(Boolean);
+    sp.src >= 0 && !sp.unresolved && cites.length < 2 ? h('div', { class: 'go' }, 'Click: see the passage in the source') : null].filter(Boolean);
 }
 const pop = document.getElementById('pop');
 let popTimer = null;
@@ -984,7 +1022,7 @@ function showPop(mk) {
   clearTimeout(popTimer);
   if (sp.kind === 'judge') pop.replaceChildren(...judgePop(sp, S));
   else pop.replaceChildren(...[
-    h('div', { class: 'o', style: '--c:' + CATS[catOf(S.cat)].c }, h('span', { class: 'dot' }), sourceName(S)),
+    h('div', { class: 'o', style: '--c:' + srcColor(S) }, h('span', { class: 'dot' }), sourceName(S)),
     S.sub ? h('div', { class: 'w' }, S.sub) : null,
     h('div', { class: 'd' }, KIND_TEXT[sp.kind](sp.n) + ' · ' + CONF_TEXT[sp.conf] + ' · entry ' + S.turn),
     sp.also && sp.also.length ? h('div', { class: 'a' }, 'Also found in: ' + sp.also.map((i) => sourceName(state.chat.sources[i]) + ' (entry ' + state.chat.sources[i].turn + ')').join(', ') + (sp.more ? ' and ' + sp.more + ' more' : '') + '.') : null,
@@ -998,6 +1036,13 @@ function showPop(mk) {
   root.querySelectorAll('mark.at').forEach((m) => { const o = root._spans[+m.dataset.i]; if (o === sp || (sp.ref && o.ref === sp.ref)) m.classList.add('on'); });
 }
 function hidePop() { popTimer = setTimeout(() => { pop.style.display = 'none'; document.querySelectorAll('mark.at.on').forEach((m) => m.classList.remove('on')); }, 120); }
+// the bubble stays open under the pointer: the excerpts of a summary are clickable
+pop.addEventListener('mouseenter', () => clearTimeout(popTimer));
+pop.addEventListener('mouseleave', hidePop);
+// keyboard: ArrowDown on a highlighted passage moves into the bubble; leaving the bubble closes it
+pop.addEventListener('focusin', () => clearTimeout(popTimer));
+pop.addEventListener('focusout', (e) => { if (!pop.contains(e.relatedTarget)) hidePop(); });
+document.addEventListener('keydown', (e) => { if (e.key === 'ArrowDown' && e.target.matches && e.target.matches('mark.at') && pop.style.display === 'block') { const b = pop.querySelector('button'); if (b) { e.preventDefault(); b.focus(); } } });
 document.addEventListener('mouseover', (e) => { const mk = e.target.closest && e.target.closest('mark.at'); if (mk && document.body.dataset.hl !== 'off') showPop(mk); });
 document.addEventListener('mouseout', (e) => { if (e.target.closest && e.target.closest('mark.at')) hidePop(); });
 document.addEventListener('focusin', (e) => { if (e.target.matches && e.target.matches('mark.at')) showPop(e.target); });
@@ -1037,7 +1082,7 @@ const CAT_HELP = {
   user: 'What you typed.', context: 'Prompt, reminders and attachments added by Claude Code or the app.', tooldef: 'Description of a tool and its parameters (request bodies).',
   memory: 'CLAUDE.md, auto memory, instructions.', skill: 'Content of a loaded skill.', file: 'File read, written or searched.', shell: 'Shell command and its output.',
   web: 'Web search or page.', mcp: 'MCP connector call.', agent: 'Subagent launched and its report.', internal: 'Claude Code internal tool (tasks, plan…).',
-  history: 'Previous answer in the same session.', model: 'Model\'s own knowledge or synthesis, according to the judge.' };
+  history: 'Previous answer in the same session.', model: 'No source among the excerpts shown to the judge.' };
 function stepsHelp() {
   return [
     'A loop is one request to the model: what it produces (thinking, text, tool calls). It opens with what arrived during the previous loop (results, context items), marked ↻: sent with this request.',
@@ -1057,7 +1102,7 @@ function markActivate(mk, e) {
   const root = mk.closest('[data-attr]'); if (!root) return;
   e.preventDefault(); e.stopPropagation();
   const sp = root._spans[+mk.dataset.i];
-  if (sp.src >= 0) jump(sp.src, sp.so, sp.sl);
+  if (sp.src >= 0 && !sp.unresolved) jump(sp.src, sp.so, sp.sl);
 }
 document.addEventListener('click', (e) => { const mk = e.target.closest && e.target.closest('mark.at'); if (mk) markActivate(mk, e); }, true);
 document.addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.matches && e.target.matches('mark.at')) markActivate(e.target, e); });
@@ -1105,7 +1150,21 @@ async function jump(srcIdx, so, sl) {
     if (!d) { toast('Request not found on the page.'); return; }
     reveal(d); d.open = true;
     await d._load();
-    const pre = S.part === 'rawsys' ? d._sysPre : d._toolPre && d._toolPre[S.tool];
+    let pre = S.part === 'rawsys' ? d._sysPre : d._toolPre && d._toolPre[S.tool];
+    // offsets of a transcript source refer to the transcript text: a body block shows the transcript version apart
+    // (the body log can replace nested schemas of MCP tools, so its text may differ)
+    if (S.via === 'transcript' && !d._tr) {
+      const k = S.part + ':' + (S.tool || '');
+      d._trPre = d._trPre || {};
+      if (!d._trPre[k]) {
+        try {
+          const x = await getRequest(S.req, state.chat.key);
+          const text = S.part === 'rawsys' ? x.systemText : ((x.tools || []).find((t) => t.name === S.tool) || {}).text;
+          if (text != null) { d._trPre[k] = paint(h('pre', null, text), 'md'); d._body.append(h('h4', null, 'Recorded in the transcript · ' + (S.part === 'rawsys' ? 'System prompt' : S.tool)), d._trPre[k]); }
+        } catch (e) { toast('Request not found: ' + e.message); }
+      }
+      pre = d._trPre[k] || null;
+    }
     if (pre) { reveal(pre); showHit(pre, so, sl); } else d.scrollIntoView({ block: 'center' });
     return;
   }
@@ -1142,7 +1201,7 @@ function chatItem(c, withWhere) {
   return h('button', { class: 'chat-item', type: 'button', 'aria-current': state.current === c.key ? 'true' : null, onclick: () => { const a = state.picking; state.picking = null; closePicker(); location.hash = a ? cmpHash(a.key, c.key) : encodeURIComponent(c.key); } },
     withWhere ? h('div', { class: 'wh' }, h('span', { class: 'sb' }, src.replace('Claude ', '')), h('span', { class: 'pj' }, p ? projName(p) : c.projectDir)) : null,
     h('div', { class: 't' }, c.title),
-    h('div', { class: 'm' }, fmtDate(c.last || c.mtimeMs), ' · ', c.turns + (c.turns > 1 ? ' entries' : ' entry'), originBar(c.origins)));
+    h('div', { class: 'm' }, fmtDate(c.last || c.mtimeMs), ' · ', c.turns + (c.turns > 1 ? ' entries' : ' entry'), c.unknownFormat ? h('span', { class: 'badge', title: formatItems(c.formatUnknown).map((x) => x.text).join('\n') }, 'unknown format') : null, originBar(c.origins)));
 }
 function renderList() {
   const box = document.getElementById('chats'); box.textContent = '';
@@ -1263,7 +1322,13 @@ function updateRawBanner(chat) {
   ban.textContent = '';
   if (!chat || chat.raw) { ban.hidden = true; return; }
   const cmd = h('code', null, 'OTEL_LOG_RAW_API_BODIES=file:' + shortPath((state.raw && state.raw.dir) || '~/.claude-trace/raw').replace(/^~/, '$HOME') + ' claude');
-  if (chat.source === 'desktop' || chat.source === 'chat') ban.append(h('b', null, 'Request bodies unavailable'), ' for this session type: OTEL_LOG_RAW_API_BODIES only applies to Claude Code. Exact system prompt, tool definitions and request sizes are missing.');
+  // Claude Code 2.1.300+: the transcript records each request's exact system prompt and tools (change 16)
+  const rm = (chat.requestContext && chat.requestContext.main) || {};
+  const exact = rm.exact > 0;
+  const missing = ': request sizes, the context sent and side requests are missing. Exact system prompt and tool definitions are read from the transcript' + (rm.exact < rm.requests ? ' for ' + rm.exact + ' of ' + rm.requests + ' requests' : '') + '. ';
+  if (exact && state.raw && !state.raw.available) ban.append(h('b', null, 'OTEL_LOG_RAW_API_BODIES not enabled'), missing + 'Start Claude Code with ', cmd, '.');
+  else if (exact) ban.append(h('b', null, 'No request bodies for this session'), missing + 'For future sessions: ', cmd, '.');
+  else if (chat.source === 'desktop' || chat.source === 'chat') ban.append(h('b', null, 'Request bodies unavailable'), ' for this session type: OTEL_LOG_RAW_API_BODIES only applies to Claude Code. Exact system prompt, tool definitions and request sizes are missing.');
   else if (state.raw && !state.raw.available) ban.append(h('b', null, 'OTEL_LOG_RAW_API_BODIES not enabled'), ': no request bodies logged. Exact system prompt, tool definitions and request sizes are missing. Start Claude Code with ', cmd, '.');
   else ban.append(h('b', null, 'No request bodies for this session'), ': it was started without OTEL_LOG_RAW_API_BODIES. Exact system prompt, tool definitions and request sizes are missing. For future sessions: ', cmd, '.');
   ban.hidden = false;
@@ -1297,7 +1362,17 @@ function stepKind(step) {
   }
   if (step.kind === 'thinking') return 'Thinking';
   if (step.kind === 'text') return step.final ? 'Answer' : 'Intermediate text';
+  if (step.kind === 'log') return step.subtype === 'interrupted' ? step.label : 'Journal · ' + (step.subtype || '?');
   return step.label || 'Context';
+}
+/** Display category of a step: journal rows (kind 'log') never reach the model, so they are not "System context". */
+const stepCat = (step) => (step.kind === 'log' ? 'log' : catOf(step.cat));
+const stepColor = (step) => (step.kind === 'log' ? 'var(--muted)' : CATS[catOf(step.cat)].c);
+/** Short summary of a compaction boundary: trigger, context before → after, messages kept. */
+function compactText(c) {
+  if (!c) return '';
+  const n = Array.isArray(c.preserved) ? c.preserved.length : 0;
+  return ['Compaction', c.trigger, c.preTokens != null ? tokens(c.preTokens) + (c.postTokens != null ? ' → ' + tokens(c.postTokens) : '') : '', n ? plural(n, 'message') + ' kept' : ''].filter(Boolean).join(' · ');
 }
 /** Long text, fully loaded on demand; lang: highlighting language (see hlRanges). */
 function bigText(value, chatKey, lang) {
@@ -1399,7 +1474,7 @@ function stepBody(step, chatKey) {
   b._parts = {};
   if (step.kind === 'tool') {
     if (step.input != null) b.append(h('h4', null, 'Arguments sent by the model'), ...argViews(step, chatKey));
-    if (step.result != null) { b._parts.result = bigText(step.result, chatKey, resultLang(step)); b.append(h('h4', { title: sizeTitle(lenOf(step.result)) }, (step.isError ? 'Error returned' : 'Result added to context') + ' · ' + fmtSize(lenOf(step.result))), b._parts.result); }
+    if (step.result != null) { b._parts.result = bigText(step.result, chatKey, resultLang(step)); b.append(h('h4', { title: sizeTitle(lenOf(step.result)) }, (step.isError ? 'Error returned' : 'Result added to context') + ' · ' + fmtSize(lenOf(step.result)) + (step.spilled ? ' · preview only' + (step.spilled.size != null ? ', full output ' + fmtKiB(step.spilled.size) : '') : '')), b._parts.result); }
     else b.append(h('p', { class: 'note' }, 'No result logged for this call.'));
     const kv = h('dl', { class: 'kv' });
     const add = (k, v) => { if (v != null && v !== '') kv.append(h('dt', null, k), kvVal(v)); };
@@ -1419,7 +1494,7 @@ function stepBody(step, chatKey) {
       }
     }
     b.append(kv);
-    if (step.subagent) b.append(h('h4', null, 'Subagent transcript · ' + flowCountText(flowCounts(step.subagent.steps, true))), h('div', { class: 'sub' }, renderFlow(step.subagent.steps, chatKey, step.subagent.calls, undefined, step.subagent.requests)));
+    if (step.subagent) { const sm = step.subagent.meta || {}; b.append(h('h4', null, ['Subagent transcript', sm.agentType, sm.description, sm.model, flowCountText(flowCounts(step.subagent.steps, true))].filter(Boolean).join(' · ')), h('div', { class: 'sub' }, renderFlow(step.subagent.steps, chatKey, step.subagent.calls, undefined, step.subagent.requests))); }
     b.append(rawLink(chatKey, step.line, 'Raw call line, written by the model'), rawLink(chatKey, step.resultLine, 'Raw result line, sent back to the model'));
   } else if (step.kind === 'thinking') {
     b.append(lenOf(step.text) ? bigText(step.text, chatKey, 'md') : h('p', { class: 'note' }, 'Thinking content is not logged in the transcript' + (step.durationMs ? ' (duration: ' + fmtDur(step.durationMs) + ').' : '.')));
@@ -1436,17 +1511,17 @@ function stepBody(step, chatKey) {
     b.append(kv, rawLink(chatKey, step.line, 'Raw line'));
   }
   // links between steps: less important than the step itself, collapsed at the end (before the raw lines)
-  const lb = step.sid != null ? linksBlock(step.sid) : null;
+  const lb = step.sid != null && step.kind !== 'log' ? linksBlock(step.sid) : null;
   if (lb) {
     const L = linkOf(step.sid), n = (arr) => arr.filter((x) => x.kind).length;
-    const sm = [L.verdict ? VERDICT[L.verdict] || L.verdict : '', n(L.in) ? n(L.in) + ' relies on' : '', n(L.out) ? n(L.out) + ' used by' : ''].filter(Boolean).join(' · ');
+    const sm = [L.verdict ? (L.filled ? computedText(L.filled) + ' (computed)' : VERDICT[L.verdict] || L.verdict) : L.assessable === false ? 'not assessable' : '', n(L.in) ? n(L.in) + ' relies on' : '', n(L.out) ? n(L.out) + ' used by' : ''].filter(Boolean).join(' · ');
     b.insertBefore(h('details', { class: 'odet lkd' }, h('summary', null, 'Links' + (sm ? ' · ' + sm : '')), lb), b.querySelector(':scope > .rawlnk'));
   }
   return b;
 }
 function renderStep(step, chatKey) {
-  const cat = catOf(step.cat);
-  const li = h('li', { class: 'step' + (state.hidden.has(cat) ? ' hidden' : ''), 'data-cat': cat, 'data-sid': step.sid != null ? step.sid : null, style: '--c:' + CATS[cat].c });
+  const cat = stepCat(step);
+  const li = h('li', { class: 'step' + (state.hidden.has(cat) ? ' hidden' : ''), 'data-cat': cat, 'data-sid': step.sid != null ? step.sid : null, style: '--c:' + stepColor(step) });
   let sum, soft = false;
   if (step.kind === 'tool') {
     const s = summarize(step);
@@ -1454,10 +1529,13 @@ function renderStep(step, chatKey) {
     sum = h('span', { class: 's', title: s.text }, a ? attributedPlain(a.text, a.spans, false) : s.text, s.extra || '');
     if (step.name === 'Bash') paint(sum, 'sh');
   } else {
-    const t = step.kind === 'thinking' ? (lenOf(step.text) ? textOf(step.text).slice(0, 200) : 'content not logged') : textOf(step.text).replace(/\s+/g, ' ').slice(0, 220);
+    const t = step.kind === 'thinking' ? (lenOf(step.text) ? textOf(step.text).slice(0, 200) : 'content not logged') : step.compact ? compactText(step.compact) : textOf(step.text).replace(/\s+/g, ' ').slice(0, 220);
     sum = h('span', { class: 's soft', title: t }, t);
   }
   const right = [];
+  // not recognised by the parser: shown as is, counted in the session header
+  if (step.unknown || step.unknownOrigin) right.push(h('span', { class: 'badge' }, 'unknown'));
+  if (step.spilled) right.push(h('span', { class: 'badge', title: step.spilled.size != null ? 'Full output: ' + fmtKiB(step.spilled.size) : null }, 'preview only'));
   if (step.isError) right.push(h('span', { class: 'badge err' }, 'error'));
   if (step.apiError) right.push(h('span', { class: 'badge err' }, 'API error'));
   if (step.unchanged) right.push(h('span', { class: 'badge' }, 'unchanged'));
@@ -1491,11 +1569,15 @@ function cyclesOf(steps) {
 /** Displayed counts: steps = lines produced by the model in loops; context (before the 1st response, reminders) is counted separately. */
 function flowCounts(steps, withFinal) {
   const { pre, cycles } = cyclesOf(steps);
-  return { loops: cycles.length, steps: cycles.reduce((n, c) => n + c.steps.filter((s) => withFinal || !s.final).length, 0), ctx: pre.length + cycles.reduce((n, c) => n + c.back.length, 0) };
+  const ctx = (arr) => arr.filter((s) => s.kind !== 'log').length;
+  return { loops: cycles.length, steps: cycles.reduce((n, c) => n + c.steps.filter((s) => withFinal || !s.final).length, 0), ctx: ctx(pre) + cycles.reduce((n, c) => n + ctx(c.back), 0) };
 }
 const plural = (n, w) => n + ' ' + w + (n === 1 ? '' : 's');
 // ---------- links between steps ----------
-const VERDICT = { served: 'used', dead_end: 'dead end', no_effect: 'unused', redundant: 'redundant', action: 'action', unproven: 'unclear' };
+const VERDICT = { served: 'used', dead_end: 'dead end', no_later_use: 'no later use observed', redundant: 'redundant', action: 'action', unproven: 'unclear' };
+// signals computed without a model on a tool call (change 13)
+const COMPUTED = { dead_end_candidate: 'dead end candidate', redundant: 'redundant', action: 'action' };
+const computedText = (x) => { const k = String(x || '').replace(/^computed: /, ''); return COMPUTED[k] || k; };
 const LINK_KIND = { arguments: 'arguments', decision: 'decision', content: 'reused content', verification: 'verification' };
 /** Link index of a session: for each step, what it depends on (in), what depends on it (out), verdict and exact signals. */
 function buildLinks(chat) {
@@ -1516,16 +1598,18 @@ function buildLinks(chat) {
   const addFlow = (flow, t, mapP) => {
     for (const sid in flow.steps) {
       const f = flow.steps[sid], key = /^\d+$/.test(sid) ? +sid : sid;
-      Object.assign(get(key), { verdict: f.verdict, modelVerdict: f.modelVerdict, why: f.why, sameAs: f.sameAs, corrected: f.corrected, doubt: f.doubt, citedLater: f.citedLater, model: flow.model });
-      for (const u of f.uses) link(key, u.sid === 'P' ? mapP : u.sid, { kind: u.kind, quote: u.quote, conf: u.conf, prior: u.prior });
+      Object.assign(get(key), { verdict: f.verdict, modelVerdict: f.modelVerdict, why: f.why, sameAs: f.sameAs, corrected: f.corrected, doubt: f.doubt, citedLater: f.citedLater, model: flow.model,
+        assessable: f.assessable, filled: f.filled, disagree: f.disagree, computed: f.computed || get(key).computed, excerpt: f.excerpt });
+      for (const u of f.uses || []) link(key, u.sid === 'P' ? mapP : u.sid, { kind: u.kind, quote: u.quote, conf: u.conf, prior: u.prior });
     }
   };
   for (const t of chat.turns) {
     for (const s of t.steps) {
       for (const u of s.exactUses || []) link(s.sid, u.sid, { exact: true });
       if (s.flags) get(s.sid).flags = s.flags;
+      if (s.computed) Object.assign(get(s.sid), { computed: s.computed, computedOf: s.computedOf });
       if (s.subagent) {
-        for (const x of s.subagent.steps) if (x.flags) get(x.sid).flags = x.flags;
+        for (const x of s.subagent.steps) { if (x.flags) get(x.sid).flags = x.flags; if (x.computed) Object.assign(get(x.sid), { computed: x.computed, computedOf: x.computedOf }); }
         if (s.subagent.flow) addFlow(s.subagent.flow, t, s.subagent.steps[0] && s.subagent.steps[0].sid);
       }
     }
@@ -1546,6 +1630,7 @@ function refLabel(s) {
   if (s.final) return 'Final answer';
   if (s.kind === 'tool') { const x = summarize(s).text || ''; return stepKind(s) + (x ? ' · ' + (x.length > 90 ? x.slice(0, 90) + '…' : x) : ''); }
   if (s.kind === 'context') return 'Context · ' + (s.label || '');
+  if (s.kind === 'log') return stepKind(s);
   const x = textOf(s.text).replace(/\s+/g, ' ').trim();
   return (s.kind === 'thinking' ? 'Thinking' : 'Text') + (x ? ' · ' + (x.length > 80 ? x.slice(0, 80) + '…' : x) : '');
 }
@@ -1560,8 +1645,8 @@ function uselessOf(sid) {
     if (f.type === 'duplicate') out.push({ label: 'duplicate', tip: (f.reread ? 'File re-read with no change since: ' : 'Same call, same result as: ') + refName(f.of) });
     else if (f.type === 'never_called') out.push({ label: 'never called', tip: 'Tool loaded but never called: ' + f.names.join(', ') });
   }
-  if (!out.length && L.verdict === 'no_effect') out.push({ label: L.doubt ? 'unused?' : 'unused', tip: (L.why || 'Nothing later depends on it.') + (L.doubt ? ' (' + L.doubt + ')' : '') });
-  if (!out.length && L.verdict === 'redundant') out.push({ label: 'redundant', tip: (L.why || '') + (L.sameAs != null ? ' Already provided by: ' + refName(L.sameAs) : '') });
+  if (!out.length && L.verdict === 'no_later_use') out.push({ label: L.doubt ? 'no later use?' : 'no later use', tip: (L.why || 'No later step uses it.') + (L.doubt ? ' (' + L.doubt + ')' : '') + (L.filled ? ' (computed)' : '') });
+  if (!out.length && L.verdict === 'redundant') out.push({ label: 'redundant', tip: (L.why || '') + (L.sameAs != null ? ' Already provided by: ' + refName(L.sameAs) : '') + (L.filled ? ' (computed)' : '') });
   return out;
 }
 function linksBlock(sid) {
@@ -1569,10 +1654,15 @@ function linksBlock(sid) {
   if (!L) return null;
   const box = h('div', { class: 'links' });
   const ti = state.links.where.get(sid) && state.links.where.get(sid).t.index;
-  if (L.verdict) box.append(h('p', { class: 'lv' }, h('b', null, 'Verdict: ' + (VERDICT[L.verdict] || L.verdict)), L.why ? [' — ', whyEl(L.why, ti)] : '',
+  if (L.assessable === false) box.append(h('p', { class: 'lv' }, h('b', null, 'Verdict: not assessable')));
+  // a verdict filled from the computed signal is not the model's: marked as computed
+  if (L.verdict) box.append(h('p', { class: 'lv' }, h('b', null, 'Verdict: ' + (L.filled ? computedText(L.filled) : VERDICT[L.verdict] || L.verdict)), L.filled ? h('span', { class: 'badge' }, 'computed') : null, L.why ? [' — ', whyEl(L.why, ti)] : '',
+    L.disagree ? h('span', { class: 'note' }, ' Computed: ' + computedText(L.disagree) + '.') : null,
     L.corrected ? h('span', { class: 'note' }, ' Corrected from the model\'s verdict ("' + (VERDICT[L.modelVerdict] || L.modelVerdict) + '"): ' + L.corrected + '.') : null,
     L.doubt ? h('span', { class: 'note' }, ' ' + L.doubt + '.') : null,
     L.sameAs != null ? h('span', null, ' Already provided by: ', refBtn(L.sameAs)) : null));
+  else if (L.computed) box.append(h('p', { class: 'lv' }, h('b', null, 'Computed: ' + computedText(L.computed)), L.computedOf != null && state.links.where.has(L.computedOf) ? h('span', null, ' — same as: ', refBtn(L.computedOf)) : null));
+  if (L.excerpt) box.append(h('p', { class: 'lv note' }, 'Model saw an excerpt: ' + fmtSize(L.excerpt.shown) + ' of ' + fmtSize(L.excerpt.total) + (L.excerpt.keyLines ? ', ' + plural(L.excerpt.keyLines, 'key line') : '')));
   for (const f of L.flags || []) {
     if (f.type === 'duplicate') box.append(h('p', { class: 'lv' }, h('b', null, 'Duplicate'), ' — ' + (f.reread ? 'file re-read with no change since: ' : 'same call, same result as: '), refBtn(f.of)));
     else if (f.type === 'retried') box.append(h('p', { class: 'lv' }, h('b', null, 'Retried error'), ' — call retried right after: ', refBtn(f.by)));
@@ -1582,7 +1672,7 @@ function linksBlock(sid) {
     x.kind ? h('span', { class: 'badge' }, LINK_KIND[x.kind] || x.kind) : null,
     x.prior ? h('span', { class: 'badge', title: 'Link to another entry' }, 'other entry') : null,
     x.exact ? h('span', { class: 'badge', title: 'Identical words' }, 'verbatim') : null,
-    x.quote ? h('q', { class: x.conf === 'low' ? 'lowq' : null, title: x.conf === 'low' ? 'Quote not found: unverified link' : x.conf === 'medium' ? 'Quote partly found' : 'Verified quote' }, x.quote) : null)))] : []);
+    x.quote ? h('q', { class: x.conf === 'low' ? 'lowq' : null, title: x.conf === 'low' ? 'Quote not found: unverified link' : x.conf === 'medium' ? 'Quote partly found' : 'Quote found in the cited step' }, x.quote) : null)))] : []);
   // only links confirmed by the analysis; words shared without a link are already shown by the highlights
   const strong = (arr) => arr.filter((x) => x.kind);
   box.append(...list('Relies on', strong(L.in)), ...list('Used by', strong(L.out)));
@@ -1660,7 +1750,7 @@ function analysisControl(chat) {
     help('Session analysis',
       h('ul', null,
         h('li', null, 'Each step is linked to the steps it depends on (arguments, decision, content, verification), including in another entry, with the quote that proves it.'),
-        h('li', null, 'Each result or context item gets a verdict: used, dead end, unused, redundant, action.'),
+        h('li', null, 'Each tool result gets a verdict: used, dead end, no later use observed, redundant, action; context items are not assessable.'),
         h('li', null, 'Each sentence of the answer is linked to its source.'))));
 }
 /** Progress bar: done, running, upcoming. */
@@ -1741,34 +1831,53 @@ function groupSummary(steps) {
 function renderFlow(steps, chatKey, calls, answerTurn, requests, side) {
   const { pre, cycles } = cyclesOf(steps);
   const list = h('ol', { class: 'flow' });
+  // journal rows never reach the model: their own rows, outside the context groups
+  const isLog = (s) => s.kind === 'log';
+  const preCtx = pre.filter((s) => !isLog(s)), preLog = pre.filter(isLog);
   if (pre.length) {
-    const ul = h('ul', { class: 'steps' }, flowRow('var(--c-context)', 'Context', groupSummary(pre), plural(pre.length, 'item'), h('ul', { class: 'steps nested' }, pre.map((s) => renderStep(s, chatKey)))));
+    const ul = h('ul', { class: 'steps' }, preCtx.length ? flowRow('var(--c-context)', 'Context', groupSummary(preCtx), plural(preCtx.length, 'item'), h('ul', { class: 'steps nested' }, preCtx.map((s) => renderStep(s, chatKey)))) : null, preLog.map((s) => renderStep(s, chatKey)));
     list.append(h('li', { class: 'cycle pre' }, h('span', { class: 'cyc-n', 'aria-hidden': 'true' }, '·'),
       h('div', { class: 'cyc-h' }, h('span', { class: 't' }, 'Before the first answer')), ul));
   }
+  // effort shown when it changes from the previous loop of the session (main thread), of the subagent otherwise
+  let lastEffort = answerTurn != null ? state.lastEffort : null;
   const loopOf = (msg) => { const j = cycles.findIndex((c) => c.msg === msg); return j < 0 ? null : j + 1; };
   cycles.forEach((c, i) => {
     const shown = answerTurn != null ? c.steps.filter((s) => !s.final) : c.steps;
     const hasFinal = answerTurn != null && shown.length < c.steps.length;
     const u = calls && c.msg && calls[c.msg];
     const t0 = Date.parse(c.steps[0].ts || ''), t1 = Math.max(...c.steps.concat(c.back).map((s) => Date.parse(s.resultTs || s.ts || '')).filter((x) => !isNaN(x)));
-    const meta = [u && u.ctx ? 'context ' + tokens(u.ctx) : '', u && u.out ? 'output ' + tokens(u.out) : '', !isNaN(t0) && t1 > t0 ? fmtDur(t1 - t0) : ''].filter(Boolean).join(' · ');
+    // change 18: stop reason when unusual, thinking tokens when the thinking text is not logged, effort when it changes,
+    // requested model when it differs, cache miss reason; cache writes by lifetime on hover
+    const model = (c.steps.find((s) => s.model) || {}).model;
+    const noThink = c.steps.some((s) => s.kind === 'thinking') && !c.steps.some((s) => s.kind === 'thinking' && lenOf(s.text));
+    const effort = u && u.effort != null ? (typeof u.effort === 'object' ? JSON.stringify(u.effort) : String(u.effort)) : null;
+    const miss = u && u.cacheMiss != null ? (typeof u.cacheMiss === 'object' ? u.cacheMiss.type || JSON.stringify(u.cacheMiss) : String(u.cacheMiss)) : null;
+    const ctxTitle = u && u.ctx ? ['cache read ' + tokens(u.cr || 0), 'cache write ' + tokens(u.cw || 0) + (u.cw5m != null || u.cw1h != null ? ' (5 min ' + tokens(u.cw5m || 0) + ', 1 h ' + tokens(u.cw1h || 0) + ')' : ''), 'input ' + tokens(Math.max(0, u.ctx - (u.cr || 0) - (u.cw || 0)))].join(' · ') : null;
+    const meta = [u && u.ctx ? h('span', { title: ctxTitle }, 'context ' + tokens(u.ctx)) : '', u && u.out ? 'output ' + tokens(u.out) : '', noThink && u && u.think ? 'thinking ' + tokens(u.think) : '',
+      u && u.stop && u.stop !== 'tool_use' && u.stop !== 'end_turn' ? 'stop: ' + u.stop : '', effort && effort !== lastEffort ? 'effort ' + effort : '',
+      u && u.requestedModel && model && u.requestedModel !== model ? 'requested ' + u.requestedModel : '', miss ? 'cache miss: ' + miss : '',
+      !isNaN(t0) && t1 > t0 ? fmtDur(t1 - t0) : ''].filter(Boolean).flatMap((x, k) => (k ? [' · ', x] : [x]));
+    if (effort) { lastEffort = effort; if (answerTurn != null) state.lastEffort = effort; }
     const li = h('li', { class: 'cycle' + (hasFinal ? ' end' : '') },
       h('span', { class: 'cyc-n', title: 'Loop ' + (i + 1) + ': one request to the model' }, String(i + 1)),
-      h('div', { class: 'cyc-h' }, h('span', { class: 't' }, cycleTitle(c.steps)), meta ? h('span', { class: 'm' }, meta) : null));
+      h('div', { class: 'cyc-h' }, h('span', { class: 't' }, cycleTitle(c.steps)), meta.length ? h('span', { class: 'm' }, meta) : null));
     const ul = h('ul', { class: 'steps' });
     // what arrived during the previous loop (tool results, context items) opens this one: it is sent with this request
     const arrived = (p, last) => {
-      const n = p.steps.filter((s) => s.kind === 'tool').length, k = p.back.length;
-      if (!n && !k) return null;
+      const back = p.back.filter((s) => !isLog(s)), logs = p.back.filter(isLog);
+      const n = p.steps.filter((s) => s.kind === 'tool').length, k = back.length;
+      const rows = logs.map((s) => renderStep(s, chatKey));
+      if (!n && !k) return rows;
       const txt = [n ? plural(n, 'result') : '', k ? plural(k, 'context item') : ''].filter(Boolean).join(' · ');
-      return flowRow('var(--c-context)', last ? '↻ Returned' : '↻ Arrived during loop ' + (cycles.indexOf(p) + 1), txt, null,
-        k ? h('ul', { class: 'steps nested' }, p.back.map((s) => renderStep(s, chatKey))) : null);
+      return [flowRow('var(--c-context)', last ? '↻ Returned' : '↻ Arrived during loop ' + (cycles.indexOf(p) + 1), txt, null,
+        k ? h('ul', { class: 'steps nested' }, back.map((s) => renderStep(s, chatKey))) : null)].concat(rows);
     };
-    const prev = i > 0 && arrived(cycles[i - 1], false);
-    if (prev) ul.append(prev);
+    if (i > 0) ul.append(...arrived(cycles[i - 1], false));
     const rq = requests && c.msg && requests[c.msg];
     if (rq) ul.append(requestBlock(rq, null, null, null, loopOf));
+    // no request body, but the request is recorded in the transcript (Claude Code 2.1.300+): system prompt and tools
+    else if (u && u.req && chatKey) ul.append(requestBlock({ request_id: u.req, chat: chatKey, usage: null, exact: u.exact }, null, null, null, loopOf));
     // rows in time order; internal calls made while this loop ran (summaries, suggestions) slot in where they happened
     const rows = shown.map((s) => ({ t: Date.parse(s.ts || ''), el: renderStep(s, chatKey) }));
     for (const x of (side && side.get(c.msg)) || []) {
@@ -1787,8 +1896,7 @@ function renderFlow(steps, chatKey, calls, answerTurn, requests, side) {
       ul.append(resp);
     }
     // last loop of the entry: nothing follows to carry it, so it stays at the end
-    const tail = i === cycles.length - 1 && arrived(c, true);
-    if (tail) ul.append(tail);
+    if (i === cycles.length - 1) ul.append(...arrived(c, true));
     if (ul.children.length) li.append(ul);
     list.append(li);
   });
@@ -1796,19 +1904,28 @@ function renderFlow(steps, chatKey, calls, answerTurn, requests, side) {
 }
 // ---------- request bodies (phase 4): loaded on demand ----------
 const SIZE_PARTS = [['tools', 'Tools', 'var(--c-tooldef)'], ['system', 'System prompt', 'var(--c-context)'], ['systemMsgs', 'System messages', 'var(--c-memory)'], ['history', 'History', 'var(--c-history)'], ['toolResults', 'Tool results', 'var(--c-file)'], ['other', 'Other', 'var(--c-internal)']];
+/** Size on disk as Claude Code writes it ("Output too large (76.7KB)"): base 1024. */
+function fmtKiB(n) { n = n || 0; return n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(1) + ' MB'; }
 function fmtBytes(n) { n = n || 0; return n < 1000 ? n + ' B' : n < 1e6 ? (n / 1000).toFixed(1) + ' KB' : (n / 1e6).toFixed(1) + ' MB'; }
 const reqCache = new Map();
-function getRequest(id) {
-  if (!reqCache.has(id)) reqCache.set(id, api('/api/request?req=' + encodeURIComponent(id)).then((r) => r.json()).catch((e) => { reqCache.delete(id); throw e; }));
+/** One request on demand; chatKey: served from the request recorded in the transcript (no request body). */
+function getRequest(id, chatKey) {
+  const k = (chatKey || '') + '\u0000' + id;
+  if (!reqCache.has(k)) reqCache.set(k, api('/api/request?req=' + encodeURIComponent(id) + (chatKey ? '&id=' + encodeURIComponent(chatKey) : '')).then((r) => r.json()).catch((e) => { reqCache.delete(k); throw e; }));
   while (reqCache.size > 30) reqCache.delete(reqCache.keys().next().value);
-  return reqCache.get(id);
+  return reqCache.get(k);
 }
+/** Images and documents of a request part: counted apart, their base64 payload is never turned into tokens. */
+const mediaOf = (x) => (x && x.media && (x.media.count > 0 || x.media.unmeasured) ? x.media : null);
+const mediaText = (m) => plural(m.count, 'image/document').replace('image/documents', 'images/documents');
 function sizeTable(sizes) {
   const T = sizes.total || 1;
+  const m = mediaOf(sizes);
   return h('div', null,
     h('div', { class: 'sizebar', role: 'img', 'aria-label': 'Request size breakdown' }, SIZE_PARTS.map(([k, l, c]) => (sizes[k] ? h('i', { style: 'width:' + (sizes[k] / T) * 100 + '%;--c:' + c, 'data-tip': l + ': ' + fmtReqSize(sizes[k]) + ' (' + (sizes[k] || 0).toLocaleString('en-US') + ' bytes, ' + fmtPct(sizes[k] / T) + ')', 'data-c': c }) : null))),
     h('table', { class: 'sizes' }, h('tbody', null,
       SIZE_PARTS.map(([k, l, c]) => h('tr', null, h('td', null, h('span', { class: 'dot', style: '--c:' + c }), l), h('td', { class: 'n', title: reqTitle(sizes[k]) }, fmtReqSize(sizes[k])), h('td', { class: 'n' }, fmtPct((sizes[k] || 0) / T)))),
+      m ? h('tr', null, h('td', null, h('span', { class: 'dot', style: '--c:var(--c-internal)' }), 'Images and documents'), h('td', { class: 'n', title: m.unmeasured ? null : (m.bytes || 0).toLocaleString('en-US') + ' bytes of base64 in the request' }, m.unmeasured ? 'not measured' : String(m.count)), h('td')) : null,
       h('tr', null, h('td', null, h('b', null, 'Total')), h('td', { class: 'n', title: reqTitle(sizes.total) }, h('b', null, fmtReqSize(sizes.total))), h('td')))));
 }
 const CACHE_PARTS = [['cacheRead', 'Cache read', 'var(--c-shell)'], ['cacheWrite', 'Cache write', 'var(--c-entry)'], ['input', 'Input', 'var(--c-answer)']];
@@ -1831,17 +1948,22 @@ function threadOf(r, loopOf) {
 /** "Request sent" row: the summary is in the chat, the content is loaded when opened. */
 function requestBlock(r, title, what, color, loopOf) {
   const u = r.usage, ctx = u ? u.input + u.cacheRead + u.cacheWrite : 0;
-  const th = threadOf(r, loopOf), sent = (r.sent || r.sizes).total;
-  const sum = [what, th.label, th.cont ? '' : plural(r.tools, 'tool'), ctx ? 'model reads ' + tokens(ctx) : '', r.compacted ? 'compacted' : ''].filter(Boolean).join(' · ');
+  // r.chat: request recorded in the transcript only (no body): no sizes, no thread status
+  const tr = !!r.chat;
+  const th = tr ? null : threadOf(r, loopOf), sz = tr ? null : r.sent || r.sizes, m = mediaOf(sz);
+  const sum = tr ? (what || '')
+    : [what, th.label, th.cont ? '' : plural(r.tools, 'tool'), ctx ? 'model reads ' + tokens(ctx) : '', r.compacted ? 'compacted' : '', m && !m.unmeasured ? mediaText(m) : ''].filter(Boolean).join(' · ');
   const body = h('div', { class: 'step-b reqbody' });
-  const li = flowRow(color || 'var(--c-tooldef)', title || 'Request sent', sum, h('span', { title: reqTitle(sent) }, fmtReqSize(sent) + ' sent'), body);
+  // a transcript record is the context the model read (rebuilt), not what this request sent
+  const k = tr ? (title ? title + ' · from the transcript' : 'Context read by the model (from the transcript)') : title || 'Request sent';
+  const li = flowRow(color || 'var(--c-tooldef)', k, sum, tr ? null : h('span', { title: reqTitle(sz.total) }, fmtReqSize(sz.total) + ' sent'), body);
   const d = li.firstChild;
   d.classList.add('reqblk'); d.dataset.req = r.request_id;
-  d._side = !!title;
+  d._side = !!title; d._tr = tr; d._body = body;
   let pending = null;
   d._load = () => pending || (pending = (async () => {
     body.replaceChildren(h('p', { class: 'note' }, 'Loading request…'));
-    try { body.replaceChildren(...requestBody(await getRequest(r.request_id), d)); }
+    try { body.replaceChildren(...requestBody(await getRequest(r.request_id, r.chat), d)); }
     catch (e) { pending = null; body.replaceChildren(h('p', { class: 'note' }, 'Error: ' + e.message)); }
   })());
   d.addEventListener('toggle', () => { if (d.open) d._load(); });
@@ -1849,15 +1971,17 @@ function requestBlock(r, title, what, color, loopOf) {
 }
 function requestBody(x, d) {
   const out = [];
-  const cont = x.threaded && x.chain > 1;
-  if (cont) {
+  // recorded in the transcript (no request body): exact system prompt, tools and settings, no sizes nor messages
+  const tr = x.source === 'transcript';
+  const cont = !tr && x.threaded && x.chain > 1;
+  if (tr) { /* no sizes */ } else if (cont) {
     out.push(h('h4', null, 'Sent in this request · new messages only'), sizeTable(x.sent));
     out.push(h('p', { class: 'note' }, 'Request ' + x.chain + ' of a message thread: the server keeps what earlier requests sent (system prompt, tools, history).'));
     out.push(h('h4', null, 'Context read by the model · whole thread'), sizeTable(x.sizes));
   } else out.push(h('h4', null, 'Sent in this request' + (x.threaded ? ' · starts a message thread' : ' · whole conversation')), sizeTable(x.sizes));
-  out.push(h('h4', null, 'Context by cache status'), x.usage ? cacheTable(x.usage) : h('p', { class: 'note' }, 'Usage not logged.'));
+  if (!tr) out.push(h('h4', null, 'Context by cache status'), x.usage ? cacheTable(x.usage) : h('p', { class: 'note' }, 'Usage not logged.'));
   // the main thread shows the response in its own row; a side request has no other place for it
-  if (d._side) out.push(h('h4', null, 'Response'), h('div', null, 'output ' + (x.usage ? tokens(x.usage.output) : '—') + (x.stop_reason ? ' · stop: ' + x.stop_reason : '')), x.response && x.response.length ? h('div', null, x.response.map((b) =>
+  if (d._side && !tr) out.push(h('h4', null, 'Response'), h('div', null, 'output ' + (x.usage ? tokens(x.usage.output) : '—') + (x.stop_reason ? ' · stop: ' + x.stop_reason : '')), x.response && x.response.length ? h('div', null, x.response.map((b) =>
     b.type === 'text' ? paint(h('pre', null, b.text), 'md')
     : b.type === 'tool_use' ? h('div', null, h('div', { class: 'note' }, 'Tool call · ' + b.name), paint(h('pre', null, JSON.stringify(b.input, null, 2)), 'json'))
     : b.type === 'thinking' && b.text ? h('details', null, h('summary', { class: 'note' }, 'Thinking'), paint(h('pre', null, b.text), 'md'))
@@ -1866,7 +1990,10 @@ function requestBody(x, d) {
   const sc = x.sentContent || { messages: [], dropped: 0 };
   // same rows as a loop (rail, kind, preview, size), with the colors used elsewhere: a call and its result take the tool's category
   const preview = (t) => (t || '').replace(/\s+/g, ' ').trim().slice(0, 220);
-  const size = (bytes, badge) => [badge ? h('span', { class: 'badge' + (badge === 'error' ? ' err' : '') }, badge) : null, h('span', { title: reqTitle(bytes) }, ' ' + fmtReqSize(bytes))];
+  const size = (bytes, badge, media, textual) => [badge ? h('span', { class: 'badge' + (badge === 'error' ? ' err' : '') }, badge) : null,
+    // an image or document: its count, never a token estimate from its base64 payload
+    media && media.count ? h('span', { title: (media.bytes || 0).toLocaleString('en-US') + ' bytes of base64 in the request' }, ' ' + mediaText(media)) : null,
+    media && media.count && !textual ? null : h('span', { title: reqTitle(bytes) }, ' ' + fmtReqSize(bytes))];
   const item = (c, k, sum, mono, right, body, attrs) => {
     const li = flowRow(c, k, sum, right, body ? h('div', { class: 'step-b' }, body) : null);
     if (mono) li.querySelector('.s').classList.remove('soft');
@@ -1906,12 +2033,15 @@ function requestBody(x, d) {
     let li, kind;
     if (b.type === 'tool_result') {
       kind = 'Tool result';
-      li = item(CATS[catOf(b.cat)].c, kind + (b.name ? ' · ' + b.name : ''), preview(b.text) || '(empty)', true, size(b.bytes, b.error ? 'error' : null), paint(h('pre', null, b.text || '(empty)'), 'md'));
+      li = item(CATS[catOf(b.cat)].c, kind + (b.name ? ' · ' + b.name : ''), preview(b.text) || '(empty)', true, size(b.bytes, b.error ? 'error' : null, b.media, !!b.text), paint(h('pre', null, b.text || '(empty)'), 'md'));
     } else if (b.type === 'tool_addition') {
       kind = 'Tool added';
       const pre = paint(h('pre', null, b.text || '(no description)'), 'md');
       if (b.text) d._toolPre[b.name] = pre;
       li = item('var(--c-tooldef)', kind + ' · ' + b.name, preview(b.text), false, size(b.bytes), pre, { 'data-tool': b.name });
+    } else if (b.type === 'tool_removal') {
+      kind = 'Tool removal';
+      li = item('var(--c-tooldef)', kind + ' · ' + (b.name || '?'), '', false, size(b.bytes), null);
     } else if (b.type === 'text') {
       const [c, k] = m.role === 'system' ? ['var(--c-memory)', 'System message'] : m.role === 'assistant' ? ['var(--c-model)', 'Assistant text'] : ['var(--c-user)', 'User text'];
       kind = k;
@@ -1924,18 +2054,22 @@ function requestBody(x, d) {
       li = item('var(--c-model)', kind, b.text ? preview(b.text) : 'content not logged', false, size(b.bytes), b.text ? paint(h('pre', null, b.text), 'md') : null);
     } else {
       kind = b.type;
-      li = item('var(--c-internal)', kind, '', false, size(b.bytes), null);
+      li = item('var(--c-internal)', kind, '', false, size(b.bytes, null, b.media), null);
     }
     items.push(tag(li, kind, b.bytes));
   }
   if (cont) list.append(...items);
   else if (items.length) list.append(group('var(--c-history)', 'Messages', items));
-  out.push(h('h4', null, 'Context sent'), list.children.length ? list : h('p', { class: 'note' }, 'Nothing sent.'));
+  if (tr) {
+    out.push(h('h4', null, 'Context read by the model'));
+    if (x.exact === false || (x.chain && !x.chain.complete)) out.push(h('p', { class: 'note' }, 'message chain incomplete: tools may be missing'));
+    if (list.children.length) out.push(list);
+  } else out.push(h('h4', null, 'Context sent'), list.children.length ? list : h('p', { class: 'note' }, 'Nothing sent.'));
   if (sc.dropped) out.push(h('p', { class: 'note' }, plural(sc.dropped, 'earlier message') + ' not kept by compaction.'));
   const kv = h('dl', { class: 'kv' });
   const add = (k, v) => { if (v != null && v !== '') kv.append(h('dt', null, k), kvVal(v)); };
   add('Model', x.model); add('Source', x.query_source); add('Request', x.request_id);
-  for (const k of ['max_tokens', 'thinking', 'context_management', 'betas', 'output_config', 'thread', 'stream', 'temperature', 'tool_choice']) add(k, x.settings[k]);
+  for (const k of ['max_tokens', 'thinking', 'context_management', 'betas', 'output_config', 'thread', 'stream', 'temperature', 'tool_choice']) add(k, (x.settings || {})[k]);
   out.push(h('h4', null, 'Settings'), kv);
   return out;
 }
@@ -1971,35 +2105,45 @@ function catChips(counts, fmt) {
 }
 /** "Where this answer comes from" panel: share of the text attributed to each origin, sources, and the judge. */
 function originPanel(finals, chat, t) {
-  const st = { total: 0, exact: {}, judged: {}, own: 0, low: 0, bySrc: {} };
+  const st = { total: 0, exact: {}, judged: {}, own: 0, unk: 0, unsup: 0, low: 0, bySrc: {} };
   for (const s of finals) {
     const x = spanStats(textOf(s.text), mergedSpans(s));
-    st.total += x.total; st.own += x.own; st.low += x.low;
+    st.total += x.total; st.own += x.own; st.unk += x.unk; st.unsup += x.unsup; st.low += x.low;
     for (const k of ['exact', 'judged', 'bySrc']) for (const c in x[k]) st[k][c] = (st[k][c] || 0) + x[k][c];
   }
   if (!st.total) return null;
   const T = st.total;
   const sum = (o) => Object.values(o).reduce((a, b) => a + b, 0);
   const judged = finals.filter((s) => s.judge);
+  // excerpts shown to the judge (N) out of the candidates (M), summed over the judged answers
+  const jsum = (k) => (judged.some((s) => s.judge[k] != null) ? judged.reduce((n, s) => n + (s.judge[k] || 0), 0) : null);
+  const own = ownLabel(jsum('chunks'), jsum('candidates'));
   const box = h('div', { class: 'origin' });
   const seg = (n, cls, c, title) => (n ? h('i', { class: cls || null, style: 'width:' + (n / T) * 100 + '%' + (c ? ';--c:' + c : ''), 'data-tip': title + ': ' + fmtPct(n / T), 'data-c': c || 'var(--muted)' }) : null);
   box.append(h('div', { class: 'obar', role: 'img', 'aria-label': 'Share of text attributed to each source' },
     sortCatKeys(Object.keys(st.exact)).map((k) => seg(st.exact[k], null, CATS[k.split(':')[0]].c, catKeyLabel(k) + ', verbatim')),
     sortCatKeys(Object.keys(st.judged)).map((k) => seg(st.judged[k], 'para', CATS[k.split(':')[0]].c, catKeyLabel(k) + ', paraphrased')),
-    seg(st.own, null, CATS.model.c, 'Model\'s own knowledge or synthesis'),
+    seg(st.own, null, CATS.model.c, own),
+    seg(st.unsup, 'para', 'var(--muted)', 'Not supported by the cited excerpt'),
+    seg(st.unk, null, 'var(--muted)', UNK.label),
     seg(st.low, 'low', null, 'Weak hints')));
   const exactN = sum(st.exact), judgedN = sum(st.judged);
+  const rest = 1 - (exactN + judgedN + st.own + st.unk + st.unsup + st.low) / T;
   const det = h('details', { class: 'odet' }, h('summary', null, [
     'Verbatim ' + fmtPct((exactN + st.low) / T),
     judged.length ? 'paraphrased ' + fmtPct(judgedN / T) : null,
-    judged.length ? 'model ' + fmtPct(st.own / T) : null,
-    'unattributed ' + fmtPct(1 - (exactN + judgedN + st.own + st.low) / T)].filter(Boolean).join(' · ') + ' — details',
+    judged.length ? 'no source found ' + fmtPct(st.own / T) : null,
+    st.unsup ? 'not supported ' + fmtPct(st.unsup / T) : null,
+    st.unk ? 'unknown ' + fmtPct(st.unk / T) : null,
+    'unattributed ' + fmtPct(rest)].filter(Boolean).join(' · ') + ' — details',
     help('Answer origin',
       'The bar shows the share of the answer text (in word characters) attributed to each source.',
       h('ul', null,
         h('li', null, 'Verbatim: passage found as-is in the context (solid color). Weak hints are counted here.'),
         h('li', null, 'Paraphrased: linked to a source by the judge (hatched). Only exists after analysis.'),
-        h('li', null, 'Model: own knowledge or synthesis, according to the judge (gray).'),
+        h('li', null, 'No source found: no source among the excerpts shown to the judge (gray).'),
+        h('li', null, 'Not supported: the cited excerpt contradicts the sentence or is unrelated to it.'),
+        h('li', null, 'Unknown: the judge could not tell, or the cited source is gone.'),
         h('li', null, 'Unattributed: the rest.')),
       '"Sources" lists the sources that weigh the most; click to open one.')));
   box.append(det);
@@ -2009,8 +2153,10 @@ function originPanel(finals, chat, t) {
   if (judged.length) {
     det.append(h('div', { class: 'orow' }, h('span', { class: 'lbl' }, 'Paraphrased, according to the judge'),
       sortCatKeys(Object.keys(st.judged)).map((k) => h('span', { class: 'chip', style: '--c:' + CATS[k.split(':')[0]].c }, h('span', { class: 'dot hatch' }), catKeyLabel(k), h('span', { class: 'n' }, fmtPct(st.judged[k] / T)))),
-      h('span', { class: 'chip', style: '--c:' + CATS.model.c }, h('span', { class: 'dot' }), 'Own knowledge or synthesis', h('span', { class: 'n' }, fmtPct(st.own / T))),
-      h('span', { class: 'chip', style: '--c:var(--line)' }, h('span', { class: 'dot' }), 'Unattributed', h('span', { class: 'n' }, fmtPct(1 - (exactN + judgedN + st.own + st.low) / T)))));
+      h('span', { class: 'chip', style: '--c:' + CATS.model.c, title: own }, h('span', { class: 'dot' }), own, h('span', { class: 'n' }, fmtPct(st.own / T))),
+      st.unsup ? h('span', { class: 'chip', style: '--c:var(--muted)' }, h('span', { class: 'dot hatch' }), 'Not supported by the cited excerpt', h('span', { class: 'n' }, fmtPct(st.unsup / T))) : null,
+      st.unk ? h('span', { class: 'chip', style: '--c:var(--muted)' }, h('span', { class: 'dot' }), UNK.label, h('span', { class: 'n' }, fmtPct(st.unk / T))) : null,
+      h('span', { class: 'chip', style: '--c:var(--line)' }, h('span', { class: 'dot' }), 'Unattributed', h('span', { class: 'n' }, fmtPct(rest)))));
   } else {
     det.append(h('div', { class: 'orow' }, h('span', { class: 'chip', style: '--c:var(--line)' }, h('span', { class: 'dot' }), 'Unattributed', h('span', { class: 'n' }, fmtPct(1 - (exactN + st.low) / T)))));
   }
@@ -2019,9 +2165,12 @@ function originPanel(finals, chat, t) {
     top.map((i) => { const S = chat.sources[+i]; return h('button', { class: 'src', style: '--c:' + CATS[catOf(S.cat)].c, title: 'Open this source', onclick: () => jump(+i) },
       h('span', { class: 'dot' }), h('span', { class: 'nm' }, sourceName(S)), S.sub && S.cat !== 'user' && S.cat !== 'history' ? h('span', { class: 'what' }, S.sub) : null); })));
   const j = judged[0] && judged[0].judge;
-  box.append(h('div', { class: 'jrow' }, j ? h('span', { class: 'jinfo' }, 'Analyzed by ' + j.model + ' on ' + fmtDate(j.at) + ' · ' + j.judged + ' of ' + j.sentences + ' sentence' + (j.sentences > 1 ? 's' : '') + ' judged') : null,
+  // every figure summed over the entry's judged answers
+  const nt = jsum('truncated') || 0, nc = jsum('chunks'), nm = jsum('candidates'), nj = jsum('judged') || 0, ns = jsum('sentences') || 0;
+  box.append(h('div', { class: 'jrow' }, j ? h('span', { class: 'jinfo' }, 'Analyzed by ' + j.model + ' on ' + fmtDate(j.at) + ' · ' + nj + ' of ' + ns + ' sentence' + (ns > 1 ? 's' : '') + ' judged'
+    + (nt ? ' · ' + nt + ' not judged (limit)' : '') + (nc != null ? ' · ' + nc + ' excerpt' + (nc === 1 ? '' : 's') + ' shown to the judge' + (nm != null ? ' out of ' + nm + ' candidates' : '') : '')) : null,
   help('The judge',
-    'Links paraphrases and translations to their source, or to the model itself, with a quote.',
+    'Links paraphrases and translations to their source with a quote, or says that no source was found among the excerpts shown, or that its origin is unknown.',
     h('ul', null,
       h('li', null, 'Quote not found in the source: "low" confidence.')),
     'An opinion, not proof: hatched passages.')));
@@ -2078,7 +2227,10 @@ function renderTurn(t, chat) {
   const fc = flowCounts(t.steps, false);
   // loops and steps are counted in the "Steps" title: no duplicate here
   const flowState = !t.steps.some((s) => 'msg' in s) ? '' : !t.flow ? 'links not analyzed' : t.flow.missing ? t.flow.missing + ' step' + (t.flow.missing > 1 ? 's' : '') + ' added since analysis' : t.flow.subPending ? t.flow.subPending + ' subagent' + (t.flow.subPending > 1 ? 's' : '') + ' not analyzed' : '';
-  const meta = [t.prompt && fmtDate(t.prompt.ts), body.length ? '' : '0 steps', fmtDur(t.durationMs), flowState,
+  // checks of the links analysis (change 12, 13): results the model saw as excerpts, verdicts against the computed signals
+  const ck = (t.flow && t.flow.checks) || {};
+  const checks = [ck.excerpted ? plural(ck.excerpted, 'result') + ' excerpted' : '', ck.disagree ? plural(ck.disagree, 'disagreement') : '', ck.filled ? plural(ck.filled, 'verdict') + ' computed' : ''].filter(Boolean).join(' · ');
+  const meta = [t.prompt && fmtDate(t.prompt.ts), body.length ? '' : '0 steps', fmtDur(t.durationMs), flowState, checks,
     u.requests ? u.requests + ' model request' + (u.requests > 1 ? 's' : '') : '', u.maxContext ? 'context ' + tokens(u.maxContext) : '', u.output ? 'output ' + tokens(u.output) : ''].filter(Boolean).join(' · ');
   const cons = turnConsumption(t);
   sec.hidden = state.tab !== t.index;
@@ -2159,6 +2311,7 @@ function renderChat(chat, tab) {
     h('h2', { title: chat.title }, chat.title),
     h('div', { class: 'facts' }, fact('Source', chat.source === 'desktop' ? 'Claude Desktop' : chat.source === 'chat' ? 'Chat claude.ai / Desktop' : chat.source === 'import' ? 'imported' : 'Claude Code'), fact('Project', chat.source === 'desktop' || chat.source === 'chat' ? (state.projects.find((x) => x.projectDir === chat.projectDir) || {}).name || '' : shortPath(chat.cwd || chat.projectDir)), fact('On', fmtDate(chat.first)), fact('Entries', String(prompts.length)), fact('Model', (chat.models || []).join(', '))),
     h('div', { class: 'info' },
+      formatNote(chat),
       h('div', { class: 'facts' }, fact('End', fmtDate(chat.last)), fact('Model requests', tok.req ? String(tok.req) : ''), cons.total ? consumptionEl('Tokens used ', fmtTok(cons.total), Object.assign(cons, { scope: 'session' })) : null, fact('Output tokens', tok.out ? fmtTok(tok.out) : ''), fact('Claude Code', chat.version), fact('Branch', chat.gitBranch)))));
   const ctl = analysisControl(chat);
   const flowbar = ctl ? h('div', { class: 'flowbar', id: 'anactl' }, ctl) : null;
@@ -2183,6 +2336,7 @@ function renderChat(chat, tab) {
   state.shown = shown.map((t) => t.index);
   const legend = h('div', { class: 'legend' }, tabbar);
   chat.side = sideRequests(chat, shown);
+  state.lastEffort = null;
   const sections = shown.map((t) => { const sec = renderTurn(t, chat); sec.dataset.turnIndex = t.index; return sec; });
   view.replaceChildren(head, flowbar || '', h('div', { id: 'anaprog' }, analysisPanel(chat) || ''), legend, ...sections);
   updateRawBanner(chat);
@@ -2191,6 +2345,19 @@ function renderChat(chat, tab) {
   if (state.tab != null) history.replaceState(null, '', '#' + encodeURIComponent(chat.key) + '/' + state.tab);
   document.getElementById('main').scrollTop = 0;
   graphSetChat(chat);
+}
+/** Names the parser does not recognise (change 17): version · category · name ×n, never guessed. */
+function formatItems(f) {
+  const out = [];
+  for (const [v, cats] of Object.entries(f || {})) for (const [cat, names] of Object.entries(cats || {})) for (const [n, c] of Object.entries(names || {})) out.push({ text: v + ' · ' + cat + ' · ' + n + ' ×' + c, c });
+  return out;
+}
+function formatNote(chat) {
+  let items = formatItems(chat.formatUnknown);
+  if (!items.length) items = formatItems({ '?': { system: chat.unknownSystem || {}, origin: chat.unknownOrigin || {} } });
+  if (!items.length) return null;
+  const all = items.map((x) => x.text);
+  return h('div', { class: 'facts' }, h('span', { title: all.join('\n') }, 'Unknown format ', h('b', null, all.slice(0, 4).join('; ') + (all.length > 4 ? '; +' + (all.length - 4) : ''))));
 }
 function parseHash() {
   const raw = location.hash.slice(1);
@@ -2263,16 +2430,16 @@ function chatMarkdown(chat) {
       L.push('### Steps', '');
       for (const x of steps) {
         if (x.kind === 'tool') { const sm = summarize(x); L.push('- **' + stepKind(x) + '** `' + inline(sm.text || '') + '`' + (x.isError ? ' — error' : '') + (x.result != null ? ' → ' + fmtSize(lenOf(x.result)) : '') + (x.durationMs ? ', ' + fmtDur(x.durationMs) : '')); }
-        else L.push('- ' + (CATS[catOf(x.cat)] ? CATS[catOf(x.cat)].label + ' · ' : '') + x.label + (x.unchanged ? ' (unchanged)' : ''));
+        else L.push('- ' + (x.kind === 'log' ? stepKind(x) : (CATS[catOf(x.cat)] ? CATS[catOf(x.cat)].label + ' · ' : '') + x.label) + (x.unchanged ? ' (unchanged)' : ''));
       }
       L.push('');
     }
     const finals = t.steps.filter((x) => x.final);
     if (finals.length) {
       L.push('### Answer', '');
-      let tot = 0, ex = 0, ju = 0, own = 0;
-      for (const f of finals) { const st = spanStats(textOf(f.text), mergedSpans(f)); tot += st.total; ex += Object.values(st.exact).reduce((a, b) => a + b, 0) + st.low; ju += Object.values(st.judged).reduce((a, b) => a + b, 0); own += st.own; }
-      if (tot) L.push('_Text origin: verbatim ' + fmtPct(ex / tot) + (finals.some((f) => f.judge) ? ', paraphrased ' + fmtPct(ju / tot) + ', model ' + fmtPct(own / tot) : '') + '._', '');
+      let tot = 0, ex = 0, ju = 0, own = 0, unk = 0, unsup = 0;
+      for (const f of finals) { const st = spanStats(textOf(f.text), mergedSpans(f)); tot += st.total; ex += Object.values(st.exact).reduce((a, b) => a + b, 0) + st.low; ju += Object.values(st.judged).reduce((a, b) => a + b, 0); own += st.own; unk += st.unk; unsup += st.unsup; }
+      if (tot) L.push('_Text origin: verbatim ' + fmtPct(ex / tot) + (finals.some((f) => f.judge) ? ', paraphrased ' + fmtPct(ju / tot) + ', no source found by the judge ' + fmtPct(own / tot) + (unsup ? ', not supported by the cited excerpt ' + fmtPct(unsup / tot) : '') + (unk ? ', unknown ' + fmtPct(unk / tot) : '') : '') + '._', '');
       for (const f of finals) L.push(textOf(f.text), '');
     }
   }
@@ -2358,7 +2525,7 @@ function bestPair(A, B, same) {
   return best || { ta: (pa[0] || {}).index, tb: (pb[1] || pb[0] || {}).index };
 }
 const NOISE_TYPES = new Set(['date', 'total_tokens_reminder', 'task_reminder', 'silent_turn_reminder', 'credential_org', 'session_context', 'remote_session_change', 'edited_text_file', 'deferred_tools_record', 'auto_mode', 'auto_mode_exit', 'command_permissions', 'queued_command', 'output_style']);
-const NOISE_LABELS = new Set(['System reminder', 'Local command output']);
+const NOISE_LABELS = new Set(['System reminder', 'Local command output', 'Task notification']);
 /** Context in effect during an entry: the latest version of each piece, and the union of the tool and skill lists. */
 function contextAt(chat, ti) {
   const map = new Map();
@@ -2369,14 +2536,15 @@ function contextAt(chat, ti) {
       const key = s.attachmentType || s.label;
       const listy = /_delta$/.test(s.attachmentType || '') || ['skill_listing', 'desktop_mcp_tools', 'desktop_mcp_servers'].includes(s.attachmentType);
       let e = map.get(key);
-      if (!e) map.set(key, (e = { key, label: s.label, cat: s.cat, type: s.attachmentType, items: new Set(), steps: [], listy }));
+      if (!e) map.set(key, (e = { key, label: s.label, cat: s.cat, type: s.attachmentType, origin: s.origin || null, items: new Set(), steps: [], listy }));
       if (listy) { (s.items || []).forEach((x) => e.items.add(x)); e.steps.push(s); } else e.steps = [s];
       e.label = s.label;
     }
   }
   for (const e of map.values()) {
     e.sig = e.listy && e.items.size ? [...e.items].sort().join('|') : e.steps.map((x) => x.hash).join('+');
-    e.noise = NOISE_TYPES.has(e.type) || NOISE_LABELS.has(e.label) || (!e.type && /^System/.test(e.label));
+    // task notifications and messages from another agent change from one run to the next
+    e.noise = NOISE_TYPES.has(e.type) || NOISE_LABELS.has(e.label) || (!e.type && /^System/.test(e.label)) || e.cat === 'agent' || !!e.origin;
   }
   return map;
 }
@@ -2427,18 +2595,23 @@ async function routeCompare(c) {
   renderCompare(A, B, ta, tb);
 }
 /** Request matched to an entry's final answer (else the entry's last matched request). */
-function turnRequest(T) {
-  const reqs = T.requests || {};
-  const fin = T.steps.filter((s) => s.final && s.msg && reqs[s.msg]);
-  const msg = fin.length ? fin[fin.length - 1].msg : T.steps.map((s) => s.msg).filter((m) => m && reqs[m]).pop();
-  return msg ? reqs[msg] : null;
+function turnRequest(T, chatKey) {
+  const reqs = T.requests || {}, calls = T.calls || {};
+  // a request body, else the request recorded in the transcript (Claude Code 2.1.300+)
+  const has = (m) => m && (reqs[m] || (calls[m] && calls[m].req));
+  const fin = T.steps.filter((s) => s.final && has(s.msg));
+  const msg = fin.length ? fin[fin.length - 1].msg : T.steps.map((s) => s.msg).filter(has).pop();
+  if (!msg) return null;
+  // the transcript record is preferred: the body log replaces nested schemas of MCP tools with a placeholder
+  if (calls[msg] && calls[msg].req && calls[msg].exact) return { request_id: calls[msg].req, chat: chatKey, usage: null };
+  return reqs[msg] || { request_id: calls[msg].req, chat: chatKey, usage: null };
 }
 /** Comparison of the two requests: tools present, descriptions, exact system prompt, settings. */
 function requestCompare(ra, rb, smEl, verdictUl) {
   const box = h('div', null, h('p', { class: 'note' }, 'Reading both requests…'));
   (async () => {
     let x, y;
-    try { [x, y] = await Promise.all([getRequest(ra.request_id), getRequest(rb.request_id)]); }
+    try { [x, y] = await Promise.all([getRequest(ra.request_id, ra.chat), getRequest(rb.request_id, rb.chat)]); }
     catch (e) { box.replaceChildren(h('p', { class: 'note' }, 'Could not read one of the requests: ' + e.message)); smEl.textContent = 'unreadable'; return; }
     const rows = [];
     const ta = new Map(x.tools.map((t) => [t.name, t])), tb = new Map(y.tools.map((t) => [t.name, t]));
@@ -2571,9 +2744,9 @@ function renderCompare(A, B, ia, ib) {
   v.push(ad ? 'Answers: ' + fmtPct(ad.sim) + ' words in common.' : 'No final answer to compare.');
   const verdict = h('div', { class: 'verdict' }, h('ul', null, h('li', null, v[0]), ...v.slice(1, -1).map((x) => h('li', null, x)), vi, h('li', null, v[v.length - 1])));
   const noise = rowsCtx.filter((r) => r.noise && r.st !== 'same');
-  const ra = turnRequest(TA), rb = turnRequest(TB);
+  const ra = turnRequest(TA, A.key), rb = turnRequest(TB, B.key);
   const reqSm = h('span', { class: 'sm' }, 'loading…');
-  const reqBlk = ra && rb ? h('details', { class: 'blk', open: true }, h('summary', null, 'Request sent', help('Request sent', 'Requests for the final answer of each entry, read from the request bodies logged by Claude Code. These rows take precedence over items rebuilt from the transcript.'), reqSm), requestCompare(ra, rb, reqSm, verdict.firstChild)) : null;
+  const reqBlk = ra && rb ? h('details', { class: 'blk', open: true }, h('summary', null, 'Request sent', help('Request sent', 'Requests for the final answer of each entry, read from the request recorded in the transcript or from the request bodies logged by Claude Code. These rows take precedence over items rebuilt from the transcript.'), reqSm), requestCompare(ra, rb, reqSm, verdict.firstChild)) : null;
   view.replaceChildren(...[head, verdict,
     blk('Entries', pd.sim === 1 ? 'identical' : fmtPct(pd.sim) + ' words in common', pd.sim !== 1, pd.el),
     reqBlk,
@@ -2720,7 +2893,7 @@ function dashList(p) {
         list.append(h('li', null, h('a', { class: 'chat-item', href: sessionHash(x), style: 'color:inherit;text-decoration:none' },
           h('div', { class: 'wh' }, h('span', { class: 'sb' }, src.replace('Claude ', '')), h('span', { class: 'pj' }, x.project || '')),
           h('div', { class: 't' }, x.title),
-          h('div', { class: 'm' }, fmtDate(x.last), x.detail ? ' · ' + x.detail : '', x.t != null ? ' · entry ' + x.t + (x.l ? ', step at line ' + x.l : '') : ''))));
+          h('div', { class: 'm' }, fmtDate(x.last), x.detail ? ' · ' + x.detail : '', x.side === null ? ' · side —' : x.side ? ' · side ' + tokens(x.side.ctx) + ' context, ' + tokens(x.side.out) + ' output' : '', x.t != null ? ' · entry ' + x.t + (x.l ? ', step at line ' + x.l : '') : ''))));
       }
       if (!r.sessions.length) list.append(h('li', { class: 'note' }, 'No sessions.'));
     } catch (e) { count.textContent = 'Error: ' + e.message; }
@@ -2769,6 +2942,23 @@ function dashCtx(d, go) {
   box.append(h('h4', null, 'Subagents ', help('Subagents', 'Each subagent starts from a fresh context: these figures are not mixed with the main thread.')), sa && sa.requests
     ? h('p', { class: 'note', style: 'margin-top:0' }, fmtN(sa.requests) + ' request' + (sa.requests > 1 ? 's' : '') + ' in ' + fmtN(sa.sessions) + ' session' + (sa.sessions > 1 ? 's' : '') + ': mean ' + tokens(sa.mean) + ', median ' + tokens(sa.median) + ', max ' + tokens(sa.max) + ', ' + fmtPct(sa.cacheReadShare) + ' cache read.')
     : h('p', { class: 'note', style: 'margin-top:0' }, 'No subagent requests with logged usage in these sessions.'));
+  // totals: main thread + subagents + side requests (D30); side requests are only known from request bodies
+  const tot = c.total, side = c.side;
+  if (tot) {
+    box.append(h('h4', null, 'All requests'),
+      h('p', { class: 'note', style: 'margin-top:0' }, fmtN(tot.requests) + ' requests · context ' + tokens(tot.ctx) + ' · output ' + tokens(tot.out)
+        + (side && side.requests ? ' · side requests: ' + fmtN(side.requests) + ', ' + fmtPct(side.ctx / (tot.ctx || 1)) + ' of context, ' + fmtPct(side.out / (tot.out || 1)) + ' of output' : '')));
+    const cov = [];
+    if (c.sideUnknown) cov.push(h('button', { class: 'link', type: 'button', onclick: () => go({ metric: 'side', mode: 'unknown', label: 'Sessions without request bodies' }) }, 'Excludes side requests for ' + fmtN(c.sideUnknown) + ' session' + (c.sideUnknown > 1 ? 's' : '') + ' (no request bodies)'));
+    if (c.sidePartial) cov.push('partial bodies: ' + fmtN(c.sidePartial));
+    if (side && side.noUsage) cov.push(fmtN(side.noUsage) + ' without usage');
+    if (cov.length) box.append(h('p', { class: 'note', style: 'margin-top:0' }, cov.flatMap((x, k) => (k ? [' · ', x] : [x]))));
+    if (side && side.bySource && side.bySource.length) box.append(h('table', { class: 'dt' },
+      h('thead', null, h('tr', null, h('th', null, 'Side request source'), h('th', { class: 'n', style: 'width:18%' }, 'Requests'), h('th', { class: 'n', style: 'width:20%' }, 'Context'), h('th', { class: 'n', style: 'width:20%' }, 'Output'))),
+      h('tbody', null, side.bySource.map((x) => h('tr', null, h('td', { class: 'mono' }, x.source),
+        h('td', { class: 'n' }, numBtn(x.requests, 'See sessions', () => go({ metric: 'side', item: x.source, label: 'Side requests · ' + x.source }))),
+        h('td', { class: 'n' }, fmtTok(x.ctx)), h('td', { class: 'n' }, fmtTok(x.out)))))));
+  }
   box.append(h('h4', null, 'Average request breakdown (request bodies) ', help('Request breakdown', 'Sizes estimated (≈) from the byte size of the JSON sent, at about 3 bytes per token. Hover for the exact byte count.', 'Only sessions started with request body logging (OTEL_LOG_RAW_API_BODIES) have this breakdown: they may not be representative of the others.')));
   const r = c.raw;
   if (!r.available) box.append(h('p', { class: 'note' }, 'No request bodies: the tools / system prompt / history / results breakdown is not shown. To get it, start Claude Code with OTEL_LOG_RAW_API_BODIES=file:~/.claude-trace/raw.'));
@@ -2868,6 +3058,8 @@ function dashWaste(d, go) {
     h('thead', null, h('tr', null, h('th', null, 'Category'), h('th', { class: 'n', style: 'width:16%' }, 'Count'), h('th', { class: 'n', style: 'width:20%' }, 'Tokens (≈)'), h('th', { class: 'n', style: 'width:16%' }, 'Sessions'))),
     h('tbody', null, WASTE.map(([k, l]) => { const w = d.waste[k] || { count: 0, tokens: 0, sessions: 0 }; const open = () => go({ metric: 'waste', item: k, label: l });
       return h('tr', null, h('td', null, l), h('td', { class: 'n' }, numBtn(w.count, 'See sessions', open)), h('td', { class: 'n' }, fmtTok(w.tokens)), h('td', { class: 'n' }, numBtn(w.sessions, 'See sessions', open))); }))));
+  const cr = d.waste.compaction && d.waste.compaction.rereads;
+  if (cr) box.append(h('p', { class: 'note' }, 'Re-reads: ' + fmtN(cr) + ' after compaction excluded'));
   return box;
 }
 window.addEventListener('hashchange', () => markDash(location.hash.startsWith('#dash')));
@@ -3458,7 +3650,7 @@ function graphPickEdge(ev) {
 function graphTip(n, e) {
   const tip = document.getElementById('gtip');
   if (!n) { tip.style.display = 'none'; return; }
-  const extra = [n.prompt ? CATS.user.label : '', n.turn !== state.tab ? (n.turn ? 'entry ' + n.turn : 'initial context') : '', graphUseless(n) ? 'unused' : ''].filter(Boolean).join(' · ');
+  const extra = [n.prompt ? CATS.user.label : '', n.turn !== state.tab ? (n.turn ? 'entry ' + n.turn : 'initial context') : '', graphUseless(n) ? 'tool calls of no observed use' : ''].filter(Boolean).join(' · ');
   tip.style.setProperty('--c', n.cat === 'answer' ? 'var(--c-answer)' : n.cat === 'subanswer' ? 'var(--c-agent)' : n.cat === 'entry' ? 'var(--c-entry)' : CATS[n.cat].c);
   tip.replaceChildren(h('b', null, n.label ? (n.parent ? 'Subagent · loop ' : 'Loop ') + n.loop + ' · ' + n.label : refName(n.sid)), h('span', null, extra));
   tipAt(tip, e);
