@@ -1,7 +1,7 @@
 // Runs claude-trace's own parser over recent sessions and prints counters only.
 process.argv.length=2;
 const fs=require('fs'),path=require('path'),os=require('os');
-const S=require('/Users/maxime/Dev/claude-trace/src/server.js');
+const S=require(require('path').join(__dirname, '../../src/server.js'));
 const cnt=(m,k,n=1)=>m.set(k,(m.get(k)||0)+n);
 const show=(n,m,lim=40)=>console.log('\n## '+n+'\n'+[...m].sort((a,b)=>b[1]-a[1]).slice(0,lim).map(([k,v])=>k+': '+v).join('\n'));
 (async()=>{

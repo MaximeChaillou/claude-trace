@@ -1,5 +1,5 @@
 const fs=require('fs'),path=require('path'),os=require('os');
-const {readUserLine}=require('/Users/maxime/Dev/claude-trace/src/server.js');
+const {readUserLine}=require(require('path').join(__dirname, '../../../src/server.js'));
 const root=path.join(os.homedir(),'.claude/projects');
 let files=[];
 for(const p of fs.readdirSync(root)){const d=path.join(root,p);try{for(const f of fs.readdirSync(d))if(f.endsWith('.jsonl')){const fp=path.join(d,f);const s=fs.statSync(fp);if(s.size&&s.size<150e6)files.push({fp,m:s.mtimeMs});}}catch{}}

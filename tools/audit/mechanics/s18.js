@@ -1,5 +1,5 @@
 const fs=require('fs'),path=require('path'),os=require('os');
-const S=require('/Users/maxime/Dev/claude-trace/src/server.js');
+const S=require(require('path').join(__dirname, '../../../src/server.js'));
 const files=JSON.parse(fs.readFileSync(__dirname+'/files.json'));
 const RAWD=path.join(os.homedir(),'.claude-trace/raw');
 const idx=fs.readFileSync(RAWD+'/index.jsonl','utf8').split('\n').filter(Boolean).map(JSON.parse);

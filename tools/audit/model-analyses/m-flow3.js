@@ -1,7 +1,7 @@
 // Counters only over ~/.claude-trace/flow, re-linked to sessions via the repo's own parser (read-only). No text printed.
 process.argv.length = 2;
 const fs = require('fs'), os = require('os'), path = require('path'), crypto = require('crypto');
-const SRC = '/Users/maxime/Dev/claude-trace/src';
+const SRC = require('path').join(__dirname, '../../../src');
 const S = require(SRC + '/server.js'), A = require(SRC + '/attribution.js'), F = require(SRC + '/flow.js'), J = require(SRC + '/judge.js');
 const D = path.join(os.homedir(), '.claude-trace', 'flow');
 const files = new Set(fs.readdirSync(D));

@@ -1,6 +1,6 @@
 // Counters only over ~/.claude-trace/judge (read-only). No text printed.
 const fs = require('fs'), os = require('os'), path = require('path');
-const { tokenize } = require('/Users/maxime/Dev/claude-trace/src/attribution.js');
+const { tokenize } = require(require('path').join(__dirname, '../../../src/attribution.js'));
 const D = path.join(os.homedir(), '.claude-trace', 'judge');
 const cnt = (m, k) => { m[k] = (m[k] || 0) + 1; };
 const C = { files: 0, sentences: 0, judged: 0, spans: 0, judged60: 0, chunks0: 0, chunksGE45: 0, filesAllCovered: 0, unanswered: 0 };

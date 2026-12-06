@@ -1,5 +1,5 @@
 const fs=require('fs'),path=require('path'),os=require('os');
-const S=require('/Users/maxime/Dev/claude-trace/src/server.js');
+const S=require(require('path').join(__dirname, '../../../src/server.js'));
 const RAWD=path.join(os.homedir(),'.claude-trace/raw');
 const B=(x)=>x===undefined?0:Buffer.byteLength(JSON.stringify(x));
 (async()=>{

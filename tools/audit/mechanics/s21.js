@@ -1,5 +1,5 @@
 const fs=require('fs'),path=require('path'),os=require('os');
-const S=require('/Users/maxime/Dev/claude-trace/src/server.js');
+const S=require(require('path').join(__dirname, '../../../src/server.js'));
 const files=JSON.parse(fs.readFileSync(__dirname+'/files.json'));
 const cmp=(a,b)=>{const x=a.split('.').map(Number),y=b.split('.').map(Number);for(let i=0;i<3;i++)if(x[i]!==y[i])return x[i]-y[i];return 0;};
 const T={taskNotifRows:0,taskNotifAsLocal:0,taskNotifAsPrompt:0,queued:0,queuedHuman:0,queuedAlsoUserRow:0,localCmd:0,originKinds:{},promptOrigins:{},peerPromptTurns:0};

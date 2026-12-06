@@ -1,7 +1,7 @@
 'use strict';
 // Loads the real modules with HOME redirected (so caches go to ./home, never ~/.claude-trace) and the model call stubbed.
 const path = require('path'), fs = require('fs'), Module = require('module');
-const HERE = __dirname, SRC = '/Users/maxime/Dev/claude-trace/src';
+const HERE = __dirname, SRC = require('path').join(__dirname, '../../../src');
 process.env.HOME = path.join(HERE, 'home');
 require('fs').mkdirSync(process.env.HOME, { recursive: true }); // scratch home, safe to delete
 process.env.CLAUDE_TRACE_JUDGE_CMD = path.join(HERE, 'stub-claude.js');

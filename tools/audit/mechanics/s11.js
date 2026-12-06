@@ -1,6 +1,6 @@
 const fs=require('fs'),path=require('path'),os=require('os');
-const S=require('/Users/maxime/Dev/claude-trace/src/server.js');
-const {attribute}=require('/Users/maxime/Dev/claude-trace/src/attribution.js');
+const S=require(require('path').join(__dirname, '../../../src/server.js'));
+const {attribute}=require(require('path').join(__dirname, '../../../src/attribution.js'));
 const fp=fs.readFileSync(__dirname+'/compact_files.txt','utf8').trim().split('\n')[0];
 const rows=[];let ln=0;for(const line of fs.readFileSync(fp,'utf8').split('\n')){ln++;if(!line.trim())continue;try{const r=JSON.parse(line);r.__line=ln;rows.push(r)}catch{}}
 const cb=rows.find(r=>r.type==='system'&&r.subtype==='compact_boundary');

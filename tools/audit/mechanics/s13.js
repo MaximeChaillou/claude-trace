@@ -1,7 +1,7 @@
 const fs=require('fs'),path=require('path'),os=require('os');
-const S=require('/Users/maxime/Dev/claude-trace/src/server.js');
-const {attribute}=require('/Users/maxime/Dev/claude-trace/src/attribution.js');
-const fl=require('/Users/maxime/Dev/claude-trace/src/flow.js');
+const S=require(require('path').join(__dirname, '../../../src/server.js'));
+const {attribute}=require(require('path').join(__dirname, '../../../src/attribution.js'));
+const fl=require(require('path').join(__dirname, '../../../src/flow.js'));
 const load=(fp)=>{const rows=[];let ln=0;for(const line of fs.readFileSync(fp,'utf8').split('\n')){ln++;if(!line.trim())continue;try{const r=JSON.parse(line);r.__line=ln;rows.push(r)}catch{}}return rows;};
 // part A: compact session, fragment in summary?
 {const fp=fs.readFileSync(__dirname+'/compact_files.txt','utf8').trim();const rows=load(fp);const B=rows.find(r=>r.subtype==='compact_boundary').__line;const b=S.build(rows);const src=attribute(b.turns,{keepText:true});const sum=src.find(s=>s.label==='Compaction summary');let inS=0,notS=0;

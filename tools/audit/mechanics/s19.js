@@ -1,7 +1,7 @@
 const fs=require('fs'),path=require('path'),os=require('os');
-const S=require('/Users/maxime/Dev/claude-trace/src/server.js');
-const fl=require('/Users/maxime/Dev/claude-trace/src/flow.js');
-const {attribute}=require('/Users/maxime/Dev/claude-trace/src/attribution.js');
+const S=require(require('path').join(__dirname, '../../../src/server.js'));
+const fl=require(require('path').join(__dirname, '../../../src/flow.js'));
+const {attribute}=require(require('path').join(__dirname, '../../../src/attribution.js'));
 const RAWD=path.join(os.homedir(),'.claude-trace/raw');
 const idx=fs.readFileSync(RAWD+'/index.jsonl','utf8').split('\n').filter(Boolean).map(JSON.parse);
 const load=(fp)=>{const rows=[];let ln=0;for(const line of fs.readFileSync(fp,'utf8').split('\n')){ln++;if(!line.trim())continue;try{const r=JSON.parse(line);r.__line=ln;rows.push(r)}catch{}}return rows;};

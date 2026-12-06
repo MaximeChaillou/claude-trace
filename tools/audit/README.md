@@ -1,6 +1,6 @@
 # Audit scripts (December 2026)
 
-Scripts used to produce the figures in `AUDIT.md`. They are exploratory: written fast, mostly uncommented, with absolute paths to this checkout (`/Users/maxime/Dev/claude-trace/src/...`). Keep them as a baseline to re-measure after a fix, not as maintained tooling.
+Scripts used to produce the figures in `AUDIT.md`. They are exploratory: written fast, mostly uncommented, with paths relative to this checkout's `src/`. Keep them as a baseline to re-measure after a fix, not as maintained tooling.
 
 All of them are read-only and print counters, field names, types and lengths only, never session content. None calls a model.
 

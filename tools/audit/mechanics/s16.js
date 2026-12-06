@@ -1,5 +1,5 @@
 const fs=require('fs'),path=require('path'),os=require('os');
-const S=require('/Users/maxime/Dev/claude-trace/src/server.js');
+const S=require(require('path').join(__dirname, '../../../src/server.js'));
 (async()=>{
 const sess=S.RAW.rawSessions();const rows=[];let none=0,step=0,sub=0,tot=0;const unmatchedQS={};
 const index=await S.scanIndex();

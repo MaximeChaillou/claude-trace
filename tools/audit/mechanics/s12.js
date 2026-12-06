@@ -1,6 +1,6 @@
 const fs=require('fs'),path=require('path'),os=require('os');
-const S=require('/Users/maxime/Dev/claude-trace/src/server.js');
-const {attribute}=require('/Users/maxime/Dev/claude-trace/src/attribution.js');
+const S=require(require('path').join(__dirname, '../../../src/server.js'));
+const {attribute}=require(require('path').join(__dirname, '../../../src/attribution.js'));
 const fp=fs.readFileSync(__dirname+'/compact_files.txt','utf8').trim().split('\n')[0];
 const rows=[];let ln=0;for(const line of fs.readFileSync(fp,'utf8').split('\n')){ln++;if(!line.trim())continue;try{const r=JSON.parse(line);r.__line=ln;rows.push(r)}catch{}}
 const cb=rows.find(r=>r.type==='system'&&r.subtype==='compact_boundary');const B=cb.__line;
@@ -19,7 +19,7 @@ for(const t of b.turns)for(const s of t.steps){if(s.line<=B||s.kind!=='tool')con
   const k=(X.attachmentType||X.part)+':'+X.cat+':'+sp.conf+':'+sp.kind+(pres?':PRESERVED':'');kinds[k]=(kinds[k]||0)+1;if(pres)inPres++;else notPres++;}}
 console.log('arg spans → pre-boundary sources',JSON.stringify(kinds),'inPreserved',inPres,'not',notPres,'head',headLine,'tail',tailLine,'B',B);
 // flow priorItems and staticLinks dupe/reread across boundary
-const fl=require('/Users/maxime/Dev/claude-trace/src/flow.js');
+const fl=require(require('path').join(__dirname, '../../../src/flow.js'));
 fl.staticLinks(b.turns,src);
 let rr=0,dupAcross=0;const sidLine=new Map();for(const t of b.turns)for(const s of t.steps)sidLine.set(s.sid,s.line);
 for(const t of b.turns)for(const s of t.steps)for(const f of s.flags||[])if(f.type==='duplicate'&&s.line>B&&sidLine.get(f.of)<B){dupAcross++;if(f.reread)rr++;}

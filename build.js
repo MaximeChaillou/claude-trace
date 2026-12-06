@@ -7,17 +7,19 @@ const swap = (marker, replacement) => {
   if (!out.includes(marker)) throw new Error('marker not found: ' + marker);
   out = out.replace(marker, () => replacement);
 };
+// modules are inlined once, in dependency order; a require of an inlined module becomes a reference to it
+const VAR = { attribution: 'ATTRIBUTION_MODULE', judge: 'JUDGE_MODULE', flow: 'FLOW_MODULE', raw: 'RAW_MODULE', stats: 'STATS_MODULE' };
+const linkDeps = (src) => src.replace(/require\('\.\/(attribution|judge|flow|raw|stats)'\);( \/\*__[A-Z_]+__\*\/)?/g, (_, m) => VAR[m] + ';');
+const inline = (name) => 'const ' + VAR[name] + ' = (() => {\nconst module = { exports: {} };\n' + linkDeps(read('src/' + name + '.js').replace(/^'use strict';\n/, '')) + '\nreturn module.exports;\n})();\n';
 swap('const THREE_JS = null; /*__THREE_JS__*/', 'const THREE_JS = ' + JSON.stringify({ 'three.module.js': read('src/vendor/three.module.js'), 'three.core.js': read('src/vendor/three.core.js') }) + ';');
 swap('const INDEX_HTML = null; /*__INDEX_HTML__*/', 'const INDEX_HTML = ' + JSON.stringify(read('src/index.html')).replace(/<\/script/g, '<\\/script') + ';');
-swap("const { attribute } = require('./attribution'); /*__ATTRIBUTION__*/",
-  'const ATTRIBUTION_MODULE = (() => {\nconst module = { exports: {} };\n' + read('src/attribution.js').replace(/^'use strict';\n/, '') + '\nreturn module.exports;\n})();\nconst { attribute } = ATTRIBUTION_MODULE;');
-swap("const { judge, readCache, setParallel } = require('./judge'); /*__JUDGE__*/",
-  'const JUDGE_MODULE = (() => {\nconst module = { exports: {} };\n' + read('src/judge.js').replace(/^'use strict';\n/, '').replace("const { tokenize } = require('./attribution'); /*__JUDGE_DEPS__*/", 'const { tokenize } = ATTRIBUTION_MODULE;') + '\nreturn module.exports;\n})();\nconst { judge, readCache, setParallel } = JUDGE_MODULE;');
-swap("const { staticLinks, analyzeTurn, analyzeSub, readFlow, readSubFlow, crossResolve } = require('./flow'); /*__FLOW__*/",
-  'const { staticLinks, analyzeTurn, analyzeSub, readFlow, readSubFlow, crossResolve } = (() => {\nconst module = { exports: {} };\n' + read('src/flow.js').replace(/^'use strict';\n/, '').replace("const { runModel, locate } = require('./judge'); /*__FLOW_DEPS__*/", 'const { runModel, locate } = JUDGE_MODULE;') + '\nreturn module.exports;\n})();');
-swap("const RAW = require('./raw'); /*__RAW__*/",
-  'const RAW = (() => {\nconst module = { exports: {} };\n' + read('src/raw.js').replace(/^'use strict';\n/, '') + '\nreturn module.exports;\n})();');
-swap("const { createStats } = require('./stats'); /*__STATS__*/",
-  'const { createStats } = (() => {\nconst module = { exports: {} };\n' + read('src/stats.js').replace(/^'use strict';\n/, '') + '\nreturn module.exports;\n})();');
+// each "const … = require('./x'); /*__X__*/" line of server.js: the module is inlined just before it
+for (const name of ['attribution', 'judge', 'flow', 'raw', 'stats']) {
+  const re = new RegExp("^(const [^\\n]*?= )require\\('\\./" + name + "'\\);( /\\*__[A-Z_]+__\\*/)$", 'm');
+  const m = re.exec(out);
+  if (!m) throw new Error('marker not found for module ' + name);
+  out = out.replace(m[0], () => inline(name) + m[1] + VAR[name] + ';');
+}
+if (/require\('\.\/(attribution|judge|flow|raw|stats)'\)/.test(out)) throw new Error('unresolved local require in bundle');
 fs.writeFileSync(path.join(__dirname, 'claude-trace.js'), out);
 console.log('claude-trace.js', (out.length / 1024).toFixed(1) + ' KB');

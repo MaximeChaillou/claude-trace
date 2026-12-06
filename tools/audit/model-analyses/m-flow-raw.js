@@ -1,6 +1,6 @@
 // Raw-level counters over all ~/.claude-trace/flow files (model's raw answers). No text printed.
 const fs = require('fs'), os = require('os'), path = require('path');
-const { tokenize } = require('/Users/maxime/Dev/claude-trace/src/attribution.js');
+const { tokenize } = require(require('path').join(__dirname, '../../../src/attribution.js'));
 const D = path.join(os.homedir(), '.claude-trace', 'flow');
 const cnt = (m, k, n = 1) => { m[k] = (m[k] || 0) + n; };
 const C = { files: 0, steps: 0, seen: 0, answeredNotSeen: 0, seenNotAnswered: 0, dupAnswers: 0, uses: 0, usesForwardOrSelf: 0, usesUnknownId: 0, servedNeverCitedInFile: 0, served: 0, noEffectButCited: 0, verdictOnNullSteps: 0, redundantNoSameAs: 0, redundant: 0, subFiles: 0 };

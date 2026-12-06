@@ -7,3 +7,4 @@ tests/home/
 tools/audit/mechanics/files.json
 tools/audit/mechanics/compact_files.txt
 undefined/
+.claude/worktrees/

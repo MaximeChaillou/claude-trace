@@ -1,6 +1,6 @@
 const fs=require('fs'),path=require('path'),os=require('os');
-const S=require('/Users/maxime/Dev/claude-trace/src/server.js');
-const {attribute}=require('/Users/maxime/Dev/claude-trace/src/attribution.js');
+const S=require(require('path').join(__dirname, '../../../src/server.js'));
+const {attribute}=require(require('path').join(__dirname, '../../../src/attribution.js'));
 const RAWD=path.join(os.homedir(),'.claude-trace/raw');
 const idx=fs.readFileSync(RAWD+'/index.jsonl','utf8').split('\n').filter(Boolean).map(JSON.parse);
 const fp=fs.readFileSync(__dirname+'/compact_files.txt','utf8').trim();const sid=path.basename(fp,'.jsonl');
