@@ -6,7 +6,7 @@
  *   node tools/verify.js <file.jsonl>    one session
  *   page options accepted: --dir, --desktop-dir, --no-desktop, --raw-dir, --raw-compact-dir
  * For each highlighted passage, checks that the text really exists, at the stated position, in the stated source,
- * and that this source was in the context before the text.
+ * and that this source was in the context before the text (same compaction epoch, or preserved across it).
  *
  * Also displays the shape of the data (field names, types, lengths — never the values, except the file
  * name of path fields) for context items and sub-agent calls.
@@ -15,7 +15,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const { build, scanIndex, attachRaw, RAW } = require('../src/server.js');
-const { attribute, tokenize } = require('../src/attribution.js');
+const { attribute, tokenize, eligible } = require('../src/attribution.js');
 
 // page options (--dir, --desktop-dir, --no-desktop) are read by src/server.js; the rest is a path
 const rest = []; for (let i = 2; i < process.argv.length; i++) { const a = process.argv[i]; if (a === '--dir' || a === '--desktop-dir' || a === '--raw-dir' || a === '--raw-compact-dir') i++; else if (!a.startsWith('--')) rest.push(a); }
@@ -94,15 +94,16 @@ for (const file of files) {
       extraSources = r.extra; rawCheck.sessions++; rawCheck.sources += r.extra.length;
     }
   }
-  const sources = attribute(b.turns, { keepText: true, extraSources });
+  const sources = attribute(b.turns, { keepText: true, extraSources, compactions: b.info.compactions });
   sum.ms += Date.now() - t0; sum.sessions++;
-  const check = (text, spans, line, what) => {
+  const check = (text, spans, step, what) => {
+    const line = step.line;
     for (const sp of spans) {
       sum.spans++;
       const S = sources[sp.src];
       sum.kinds[sp.kind + '/' + sp.conf] = (sum.kinds[sp.kind + '/' + sp.conf] || 0) + 1;
       sum.cats[S.cat] = (sum.cats[S.cat] || 0) + 1;
-      const ok = same(text.slice(sp.s, sp.e), S.text.slice(sp.so, sp.so + sp.sl)) && (S.line == null || S.line < line);
+      const ok = same(text.slice(sp.s, sp.e), S.text.slice(sp.so, sp.so + sp.sl)) && (S.line == null || eligible(S, { line, epoch: step.epoch }));
       if (!ok) { sum.bad++; if (sum.bad <= 10) console.log('MISMATCH', path.basename(file), what, 'line', line, sp.kind, '→ source line', S.line); }
     }
   };
@@ -113,8 +114,8 @@ for (const file of files) {
       if (s.agentId) { agents.withAgentId++; if (subFiles.includes('agent-' + s.agentId + '.jsonl')) agents.transcriptFound++; }
       if (!agents.resultShape && s.meta && s.meta.toolUseResult) agents.resultShape = shape(s.meta.toolUseResult, '', 0);
     }
-    if (s.kind === 'text' && s.attr) { sum.answers++; check(s.text, s.attr.spans, s.line, 'answer'); }
-    if (s.kind === 'tool' && s.argAttr) for (const a of s.argAttr) check(a.text, a.spans, s.line, 'argument');
+    if (s.kind === 'text' && s.attr) { sum.answers++; check(s.text, s.attr.spans, s, 'answer'); }
+    if (s.kind === 'tool' && s.argAttr) for (const a of s.argAttr) check(a.text, a.spans, s, 'argument');
   }
 }
 if (!arg || !arg.endsWith('.jsonl')) {

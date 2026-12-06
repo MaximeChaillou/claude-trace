@@ -23,7 +23,7 @@ const { spawn } = require('child_process');
 
 const INDEX_HTML = null; /*__INDEX_HTML__*/
 const THREE_JS = null; /*__THREE_JS__*/ // { 'three.module.js': …, 'three.core.js': … } in the bundle
-const { attribute } = require('./attribution'); /*__ATTRIBUTION__*/
+const { attribute, compactionModel } = require('./attribution'); /*__ATTRIBUTION__*/
 const { judge, readCache, setParallel } = require('./judge'); /*__JUDGE__*/
 const { staticLinks, analyzeTurn, analyzeSub, readFlow, readSubFlow, crossResolve } = require('./flow'); /*__FLOW__*/
 const RAW = require('./raw'); /*__RAW__*/
@@ -392,6 +392,28 @@ const clip = (s, n) => { s = String(s).replace(/\s+/g, ' ').trim(); return s.len
 const shortHash = (s) => crypto.createHash('sha1').update(String(s)).digest('hex').slice(0, 10);
 
 // ---------- building a chat ----------
+/*
+ * Contracts shared by attribution, judge, flow and stats (see AUDIT.md, plan step 1):
+ *
+ * 1. Journal rows. A "system" row whose subtype is in SYSTEM_LOG is application bookkeeping that never
+ *    reaches the model (measured: no away_summary text in any later request). It becomes a step of
+ *    kind 'log': never a source, never judged, never given a verdict. Subtypes in SYSTEM_CONTEXT stay
+ *    context steps. Any other subtype is not guessed: it becomes a 'log' step with unknown: true and is
+ *    counted in info.unknownSystem.
+ * 2. Compaction. A compact_boundary row starts a new epoch. Every step and prompt carries
+ *    epoch (when it entered) and liveTo (last epoch in which it is still in the context: its own epoch,
+ *    extended for the messages Claude Code preserves across the boundary, compactMetadata.preservedMessages).
+ *    Claude Desktop session metadata carries permanent: true. The summary row carries compactSummary: true.
+ *    Eligibility of a source for a target: attribution.eligible(S, T). info.compactions lists the boundaries.
+ * 3. Stable identifier. Every step carries uid, derived from the row uuid (or tool_use id) and the block
+ *    position, never from its rank in the session: prepending rows (Desktop metadata) or re-importing
+ *    leaves it unchanged. A source is identified by attribution.sourceKey(S) = uid + '#' + part.
+ *    sid stays a per-read sequence number for display and must not be stored in a cache.
+ */
+const SYSTEM_LOG = new Set(['turn_duration', 'api_error', 'away_summary', 'informational', 'bridge_status', 'compact_boundary']);
+const SYSTEM_CONTEXT = new Set(['init', 'local_command']);
+const uidOf = (r, suffix) => (r.uuid || 'L' + r.__line) + (suffix != null ? ':' + suffix : '');
+
 function build(rows) {
   const turns = [];
   let cur = null;
@@ -399,8 +421,9 @@ function build(rows) {
   const toolById = new Map();
   const other = {};
   const sidechain = [];
-  const info = { cwd: null, version: null, entrypoint: null, gitBranch: null, title: null, models: new Set(), first: null, last: null };
+  const info = { cwd: null, version: null, entrypoint: null, gitBranch: null, title: null, models: new Set(), first: null, last: null, compactions: [], unknownSystem: {} };
   let lastContextHash = {};
+  let epoch = 0;
 
   function newTurn(prompt) {
     const t = { index: turns.length + (prompt ? 1 : 0), prompt, steps: [], usage: {}, _msgs: new Map() };
@@ -410,7 +433,7 @@ function build(rows) {
   }
   function turn() { return cur || (cur = newTurn(null)); }
   function flushPending() { if (pending.length) { turn().steps.push(...pending); pending = []; } }
-  const base = (r) => ({ ts: r.timestamp || null, line: r.__line, uuid: r.uuid || null });
+  const base = (r) => ({ ts: r.timestamp || null, line: r.__line, uuid: r.uuid || null, epoch });
 
   for (const r of rows) {
     if (!r || typeof r !== 'object') continue;
@@ -424,7 +447,7 @@ function build(rows) {
     switch (r.type) {
       case 'user': {
         const u = readUserLine(r);
-        for (const b of u.toolResults) {
+        for (const [bi, b] of u.toolResults.entries()) {
           const step = toolById.get(b.tool_use_id);
           const text = resultText(b.content);
           if (step) {
@@ -446,7 +469,7 @@ function build(rows) {
             if (r.toolUseResult && r.toolUseResult.agentId) step.agentId = r.toolUseResult.agentId;
           } else {
             flushPending();
-            turn().steps.push({ kind: 'tool', cat: 'internal', name: '(result without call)', input: null, result: text, resultLen: text.length, isError: !!b.is_error, ...base(r) });
+            turn().steps.push({ kind: 'tool', cat: 'internal', name: '(result without call)', input: null, result: text, resultLen: text.length, isError: !!b.is_error, ...base(r), uid: uidOf(r, 'r' + bi) });
           }
         }
         if (u.isPrompt) {
@@ -454,7 +477,7 @@ function build(rows) {
             text: u.command ? u.command : u.text, raw: u.command ? u.text : null,
             images: u.images, injected: u.injected, typed: !r.textNotTyped,
             origin: (r.origin && r.origin.kind) || null, human: isHuman(r.origin), platform: r.clientPlatform || null,
-            permissionMode: r.permissionMode || null, ...base(r),
+            permissionMode: r.permissionMode || null, ...base(r), uid: uidOf(r, 'p'),
           };
           cur = newTurn(prompt);
           if (pending.length) { cur.steps.push(...pending); pending = []; }
@@ -464,8 +487,9 @@ function build(rows) {
             const step = {
               kind: 'context', cat: r.isCompactSummary ? 'context' : 'context',
               label: r.isCompactSummary ? 'Compaction summary' : u.localOutput ? 'Local command output' : 'System reminder',
-              text, hash: shortHash(text), ...base(r),
+              text, hash: shortHash(text), ...base(r), uid: uidOf(r, 'c'),
             };
+            if (r.isCompactSummary) step.compactSummary = true;
             if (u.toolResults.length) { flushPending(); turn().steps.push(step); } else pending.push(step);
           }
         }
@@ -477,22 +501,22 @@ function build(rows) {
         const m = r.message || {};
         if (m.model && m.model !== '<synthetic>') info.models.add(m.model);
         if (m.id && m.usage) t._msgs.set(m.id, m.usage);
-        for (const b of blocksOf(m.content)) {
+        for (const [bi, b] of blocksOf(m.content).entries()) {
           if (b.type === 'thinking' || b.type === 'redacted_thinking') {
-            t.steps.push({ kind: 'thinking', cat: 'model', text: b.thinking || '', durationMs: r.thinkingDurationMs || null, model: m.model, msg: m.id || null, ...base(r) });
+            t.steps.push({ kind: 'thinking', cat: 'model', text: b.thinking || '', durationMs: r.thinkingDurationMs || null, model: m.model, msg: m.id || null, ...base(r), uid: uidOf(r, bi) });
           } else if (b.type === 'text') {
             if (!b.text || !b.text.trim()) continue;
-            t.steps.push({ kind: 'text', cat: 'model', text: b.text, model: m.model, msg: m.id || null, apiError: !!r.isApiErrorMessage, ...base(r) });
+            t.steps.push({ kind: 'text', cat: 'model', text: b.text, model: m.model, msg: m.id || null, apiError: !!r.isApiErrorMessage, ...base(r), uid: uidOf(r, bi) });
           } else if (b.type === 'tool_use' || b.type === 'server_tool_use' || b.type === 'mcp_tool_use') {
             const c = categorize(b.name, b.input);
             const step = {
               kind: 'tool', id: b.id, name: b.name, input: b.input, ...c, model: m.model,
-              requestId: r.requestId || null, effort: r.effort || null, msg: m.id || null, ...base(r),
+              requestId: r.requestId || null, effort: r.effort || null, msg: m.id || null, ...base(r), uid: b.id ? 'tool:' + b.id : uidOf(r, bi),
             };
             if (b.id) toolById.set(b.id, step);
             t.steps.push(step);
           } else {
-            t.steps.push({ kind: 'other', cat: 'internal', label: b.type || 'block', text: JSON.stringify(b, null, 2), msg: m.id || null, ...base(r) });
+            t.steps.push({ kind: 'other', cat: 'internal', label: b.type || 'block', text: JSON.stringify(b, null, 2), msg: m.id || null, ...base(r), uid: uidOf(r, bi) });
           }
         }
         break;
@@ -504,7 +528,7 @@ function build(rows) {
           const q = readUserLine({ message: { content: a.prompt } });
           const human = !a.isMeta && isHuman(a.origin);
           const from = a.origin && typeof a.origin.name === 'string' ? ' · ' + clip(a.origin.name, 40) : '';
-          const step = { kind: 'context', cat: human ? 'user' : 'agent', label: human ? ATTACHMENT_LABELS.queued_command : 'Message from another agent' + from, origin: (a.origin && a.origin.kind) || null, attachmentType: a.type, text: q.command || q.text, hash: shortHash(q.text), ...base(r), ts: a.timestamp || r.timestamp || null };
+          const step = { kind: 'context', cat: human ? 'user' : 'agent', label: human ? ATTACHMENT_LABELS.queued_command : 'Message from another agent' + from, origin: (a.origin && a.origin.kind) || null, attachmentType: a.type, text: q.command || q.text, hash: shortHash(q.text), ...base(r), ts: a.timestamp || r.timestamp || null, uid: uidOf(r, 'q') };
           (cur ? cur.steps : pending).push(step);
           break;
         }
@@ -513,7 +537,10 @@ function build(rows) {
         const step = {
           kind: 'context', cat: attachmentCat(a), label: attachmentCat(a) === 'memory' || a.type === 'attached_file' ? attachmentLabel(a) : ATTACHMENT_LABELS[a.type] || attachmentLabel(a),
           attachmentType: a.type || null, text, hash, role: r.renderedRole || null, ...base(r),
+          uid: r.__line === 0 && !r.uuid ? 'desktop:' + a.type : uidOf(r, 'a'),
         };
+        // Claude Desktop session metadata: part of every request of the session, not of one epoch
+        if (r.__line === 0 && /^desktop_/.test(String(a.type))) step.permanent = true;
         if (lastContextHash[a.type] === hash) step.unchanged = true;
         lastContextHash[a.type] = hash;
         if (a.type === 'skill_listing' && Array.isArray(a.names)) step.items = a.names;
@@ -526,7 +553,19 @@ function build(rows) {
       case 'system': {
         let text = typeof r.content === 'string' ? r.content : r.content ? JSON.stringify(r.content, null, 2) : '';
         if (!text) { const { type, subtype, uuid, timestamp, __line, session_id, sessionId, ...rest } = r; delete rest._audit_timestamp; delete rest._audit_hmac; text = Object.keys(rest).length ? JSON.stringify(rest, null, 2) : ''; }
-        const step = { kind: 'context', cat: 'context', label: 'System' + (r.subtype ? ' · ' + r.subtype : ''), attachmentType: r.subtype === 'init' ? 'session_init' : null, text, hash: shortHash(text), ...base(r) };
+        const sub = r.subtype || '(none)';
+        if (sub === 'compact_boundary') {
+          const cm = r.compactMetadata && typeof r.compactMetadata === 'object' ? r.compactMetadata : {};
+          const pm = cm.preservedMessages && Array.isArray(cm.preservedMessages.uuids) ? cm.preservedMessages.uuids.filter((x) => typeof x === 'string') : [];
+          info.compactions.push({ line: r.__line, uuid: r.uuid || null, ts: r.timestamp || null, trigger: cm.trigger || null, preTokens: cm.preTokens ?? null, postTokens: cm.postTokens ?? null, preserved: pm });
+          epoch++;
+        }
+        const context = SYSTEM_CONTEXT.has(sub);
+        const known = context || SYSTEM_LOG.has(sub);
+        if (!known) info.unknownSystem[sub] = (info.unknownSystem[sub] || 0) + 1;
+        const step = { kind: context ? 'context' : 'log', cat: 'context', subtype: sub, label: 'System' + (r.subtype ? ' · ' + r.subtype : ''), attachmentType: r.subtype === 'init' ? 'session_init' : null, text, hash: shortHash(text), ...base(r), uid: uidOf(r, 's') };
+        if (!known) step.unknown = true;
+        if (sub === 'compact_boundary') step.compact = info.compactions[info.compactions.length - 1];
         if (r.subtype === 'init' && Array.isArray(r.tools)) step.items = r.tools.map(String);
         (cur ? cur.steps : pending).push(step);
         break;
@@ -543,6 +582,13 @@ function build(rows) {
     }
   }
   flushPending();
+
+  // compaction: liveTo of every step and prompt (messages preserved across a boundary stay live)
+  const cm = compactionModel(info.compactions);
+  for (const t of turns) {
+    if (t.prompt) t.prompt.liveTo = cm.liveTo(t.prompt);
+    for (const s of t.steps) s.liveTo = cm.liveTo(s);
+  }
 
   for (const t of turns) {
     // final response = texts after the last tool call
@@ -584,6 +630,7 @@ async function loadRows(file) {
   return { rows, bad };
 }
 
+const subPrompt = (p) => ({ kind: 'context', cat: 'agent', label: 'Subagent prompt', text: p.text, ts: p.ts, line: p.line, uuid: p.uuid, uid: p.uid, epoch: p.epoch, liveTo: p.liveTo });
 async function loadSubagents(entry, mainSidechain) {
   const out = {};
   const dir = entry.subDir || path.join(entry.dir, entry.id, 'subagents');
@@ -595,7 +642,7 @@ async function loadSubagents(entry, mainSidechain) {
       const { rows } = await loadRows(path.join(dir, f));
       rows.forEach((r) => { r.isSidechain = false; });
       const b = build(rows);
-      out[agentId] = { agentId, file: f, steps: b.turns.flatMap((t) => (t.prompt ? [{ kind: 'context', cat: 'agent', label: 'Subagent prompt', text: t.prompt.text, ts: t.prompt.ts, line: t.prompt.line }] : []).concat(t.steps)), calls: Object.assign({}, ...b.turns.map((t) => t.calls)) };
+      out[agentId] = { agentId, file: f, steps: b.turns.flatMap((t) => (t.prompt ? [subPrompt(t.prompt)] : []).concat(t.steps)), calls: Object.assign({}, ...b.turns.map((t) => t.calls)), compactions: b.info.compactions };
     } catch { /* unreadable file */ }
   }
   // older transcripts: subagent turns mixed into the main file
@@ -604,7 +651,7 @@ async function loadSubagents(entry, mainSidechain) {
   for (const [id, rows] of Object.entries(byAgent)) {
     if (out[id]) continue;
     const b = build(rows);
-    out[id] = { agentId: id, file: null, steps: b.turns.flatMap((t) => (t.prompt ? [{ kind: 'context', cat: 'agent', label: 'Subagent prompt', text: t.prompt.text, ts: t.prompt.ts, line: t.prompt.line }] : []).concat(t.steps)), calls: Object.assign({}, ...b.turns.map((t) => t.calls)) };
+    out[id] = { agentId: id, file: null, steps: b.turns.flatMap((t) => (t.prompt ? [subPrompt(t.prompt)] : []).concat(t.steps)), calls: Object.assign({}, ...b.turns.map((t) => t.calls)), compactions: b.info.compactions };
   }
   return out;
 }
@@ -664,7 +711,7 @@ async function attachRaw(b, rows, entry, subagents) {
       try { ctx = await RAW.requestContext(req.request_id); } catch { /* file gone */ }
       if (!ctx) continue;
       const line = main.minLine.get(msg) - 0.5;
-      const add = (o) => { const k = o.cat + '\u0000' + o.label + '\u0000' + o.text; if (seen.has(k)) return; seen.add(k); out.extra.push({ ...o, turn: t.index, sid: 'req:' + req.request_id, req: req.request_id, line, order: line, static: true }); };
+      const add = (o) => { const k = o.cat + '\u0000' + o.label + '\u0000' + o.text; if (seen.has(k)) return; seen.add(k); out.extra.push({ ...o, turn: t.index, sid: 'req:' + req.request_id, uid: 'req:' + req.request_id, req: req.request_id, line, order: line, static: true }); };
       if (ctx.systemText) add({ cat: 'context', label: 'Exact system prompt (request)', sub: clip(ctx.systemText, 90), part: 'rawsys', text: ctx.systemText });
       for (const x of ctx.tools) if (x.text) add({ cat: 'tooldef', label: 'Tool description · ' + x.name, sub: clip(x.text, 90), part: 'rawtool', tool: x.name, text: x.text });
     }
@@ -734,7 +781,7 @@ async function loadChat(entry) {
     if (s.kind === 'tool' && s.agentId && subagents[s.agentId]) { s.subagent = subagents[s.agentId]; used.add(s.agentId); }
   }
   const raw = await attachRaw(b, rows, entry, subagents);
-  const fullSources = attribute(b.turns, { keepText: true, extraSources: raw.extra });
+  const fullSources = attribute(b.turns, { keepText: true, extraSources: raw.extra, compactions: b.info.compactions });
   const sources = fullSources.map(({ text, ...rest }) => rest);
   for (const t of b.turns) for (const s of t.steps) {
     if (s.kind === 'text' && s.final) { const j = readCache(entry.key, s, opt.judgeModel); if (j) s.judge = j; }

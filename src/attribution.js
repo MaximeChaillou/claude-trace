@@ -119,9 +119,44 @@ function stringLeaves(node, path, out) {
   if (node && typeof node === 'object') for (const k of Object.keys(node)) stringLeaves(node[k], path ? path + '.' + k : k, out);
 }
 
+/**
+ * Compaction model (contract 2, see server.js build). compactions: info.compactions, in file order.
+ * Compaction i starts epoch i + 1. epochOf(line): epoch of a row at that line. liveTo(x): last epoch in
+ * which x (a step or prompt with epoch and uuid) is still in the context: its own epoch, extended through
+ * every boundary whose preserved messages include its row.
+ */
+function compactionModel(compactions) {
+  const list = Array.isArray(compactions) ? compactions : [];
+  const keep = new Map(); // uuid -> last epoch it is preserved into
+  list.forEach((c, i) => { for (const u of c.preserved || []) keep.set(u, Math.max(keep.get(u) || 0, i + 1)); });
+  const epochOf = (line) => { let e = 0; for (const c of list) if (line != null && c.line < line) e++; return e; };
+  const liveTo = (x) => { const e = x.epoch != null ? x.epoch : epochOf(x.line); return x.uuid && keep.has(x.uuid) ? Math.max(e, keep.get(x.uuid)) : e; };
+  return { epochOf, liveTo };
+}
+
+/**
+ * Can source S have reached the context of target T (a step, a sentence's step, a later item)?
+ * S came first, and is still in the context at T's epoch: same epoch, preserved across the boundaries
+ * in between, or permanent session metadata. Objects without epoch information count as epoch 0.
+ */
+function eligible(S, T) {
+  const so = S.order != null ? S.order : S.line, to = T.order != null ? T.order : T.line;
+  if (!(so < to)) return false;
+  if (S.permanent) return true;
+  const te = T.epoch || 0;
+  const live = S.liveTo != null ? S.liveTo : S.epoch || 0;
+  return te <= live;
+}
+
+/** Stable identity of a source (contract 3): survives prepended rows, re-reads and re-imports. */
+function sourceKey(S) {
+  return String(S.uid != null ? S.uid : S.sid) + '#' + S.part + (S.part === 'rawtool' && S.tool ? ':' + S.tool : '');
+}
+
 /** Order of preference when a passage appears in several sources. */
 function compareSources(a, b, T) {
-  const tier = (S) => (S.static ? 2 : S.turn === T.turn ? 0 : 1);
+  // after a compaction the summary is what the model has in front of it: it comes first
+  const tier = (S) => (S.compactSummary ? -1 : S.static ? 2 : S.turn === T.turn ? 0 : 1);
   const ta = tier(a), tb = tier(b);
   if (ta !== tb) return ta - tb;
   const ha = a.cat === 'history' ? 1 : 0, hb = b.cat === 'history' ? 1 : 0;
@@ -231,6 +266,7 @@ function resolve(T, sources) {
  * Returns the source registry.
  */
 function attribute(turns, opts) {
+  const cm = compactionModel(opts && opts.compactions);
   const sources = [];
   const targets = [];
   const seen = new Set();
@@ -238,37 +274,43 @@ function attribute(turns, opts) {
     if (typeof o.text !== 'string' || o.text.length < 2 || o.order == null) return;
     // an identical copy of a long text is kept only once per entry: reread in a later entry,
     // it remains a source of that entry (the priority rule prefers the current entry)
-    if (o.text.length > 200) { const h = o.cat + ':' + (o.static ? '' : o.turn) + ':' + hash(o.text); if (seen.has(h)) return; seen.add(h); }
+    if (o.text.length > 200) { const h = o.cat + ':' + (o.static ? '' : o.turn) + ':' + (o.epoch || 0) + ':' + hash(o.text); if (seen.has(h)) return; seen.add(h); }
+    if (o.epoch == null) o.epoch = cm.epochOf(o.order);
+    if (o.liveTo == null) o.liveTo = o.epoch;
     o.idx = sources.length;
     sources.push(o);
   };
+  // where a step-derived source lives in time (contract 2) and how it is identified (contract 3)
+  const life = (x) => ({ uid: x.uid != null ? x.uid : undefined, epoch: x.epoch != null ? x.epoch : undefined, liveTo: x.liveTo != null ? x.liveTo : undefined, permanent: x.permanent || undefined });
   let sid = 0;
   for (const t of turns) {
     const ti = t.index;
     if (t.prompt) {
       const p = t.prompt;
       p.sid = 'p' + ti;
-      addSource({ cat: p.human === false ? 'agent' : 'user', label: (p.human === false ? 'Message received, entry ' : 'User entry ') + ti, sub: clip(p.text, 90), turn: ti, sid: p.sid, part: 'prompt', line: p.line, order: p.line, text: p.text });
-      (p.injected || []).forEach((x, i) => addSource({ cat: 'context', label: 'Injected with entry ' + ti, sub: clip(x, 90), turn: ti, sid: p.sid, part: 'inj' + i, line: p.line, order: p.line, text: x, static: true }));
+      if (p.uid == null) p.uid = 'p' + ti;
+      addSource({ cat: p.human === false ? 'agent' : 'user', label: (p.human === false ? 'Message received, entry ' : 'User entry ') + ti, sub: clip(p.text, 90), turn: ti, sid: p.sid, part: 'prompt', line: p.line, order: p.line, text: p.text, ...life(p) });
+      (p.injected || []).forEach((x, i) => addSource({ cat: 'context', label: 'Injected with entry ' + ti, sub: clip(x, 90), turn: ti, sid: p.sid, part: 'inj' + i, line: p.line, order: p.line, text: x, static: true, ...life(p) }));
     }
     for (const s of t.steps) {
       s.sid = ++sid;
+      if (s.uid == null) s.uid = 'seq' + s.sid; // synthetic steps only: real ones get theirs in build()
       if (s.kind === 'context') {
-        addSource({ cat: s.cat, label: s.label, sub: clip(s.text || '', 90), turn: ti, sid: s.sid, part: 'text', line: s.line, order: s.line, text: s.text, static: s.cat !== 'user' && s.attachmentType !== 'queued_command', attachmentType: s.attachmentType || null, guide: s.attachmentType === 'mcp_instructions_delta' || s.attachmentType === 'skill_listing' });
+        addSource({ cat: s.cat, label: s.label, sub: clip(s.text || '', 90), turn: ti, sid: s.sid, part: 'text', line: s.line, order: s.line, text: s.text, static: s.cat !== 'user' && s.attachmentType !== 'queued_command' && !s.compactSummary, compactSummary: s.compactSummary || undefined, attachmentType: s.attachmentType || null, guide: s.attachmentType === 'mcp_instructions_delta' || s.attachmentType === 'skill_listing', ...life(s) });
       } else if (s.kind === 'tool') {
         const leaves = [];
         stringLeaves(s.input, '', leaves);
         for (const leaf of leaves) {
           const T = makeTarget(leaf.text, 'arg');
-          if (T.tok.n.length) targets.push(Object.assign(T, { order: s.line, turn: ti, step: s, path: leaf.path }));
+          if (T.tok.n.length) targets.push(Object.assign(T, { order: s.line, epoch: s.epoch || 0, turn: ti, step: s, path: leaf.path }));
         }
         if (typeof s.result === 'string') {
-          addSource({ cat: s.cat, server: s.server, label: s.cat === 'mcp' ? 'MCP ' + s.server + ' · ' + s.tool : s.cat === 'user' ? 'User answer · ' + s.name : s.name, sub: toolSub(s), turn: ti, sid: s.sid, part: 'result', line: s.resultLine || s.line, order: s.resultLine || s.line, text: s.result });
+          addSource({ cat: s.cat, server: s.server, label: s.cat === 'mcp' ? 'MCP ' + s.server + ' · ' + s.tool : s.cat === 'user' ? 'User answer · ' + s.name : s.name, sub: toolSub(s), turn: ti, sid: s.sid, part: 'result', line: s.resultLine || s.line, order: s.resultLine || s.line, text: s.result, ...life(s) });
         }
       } else if (s.kind === 'text' && typeof s.text === 'string') {
         const T = makeTarget(s.text, 'answer');
-        if (T.tok.n.length) targets.push(Object.assign(T, { order: s.line, turn: ti, step: s }));
-        if (s.final) addSource({ cat: 'history', label: 'Answer to entry ' + ti, sub: clip(s.text, 90), turn: ti, sid: s.sid, part: 'final', line: s.line, order: s.line, text: s.text });
+        if (T.tok.n.length) targets.push(Object.assign(T, { order: s.line, epoch: s.epoch || 0, turn: ti, step: s }));
+        if (s.final) addSource({ cat: 'history', label: 'Answer to entry ' + ti, sub: clip(s.text, 90), turn: ti, sid: s.sid, part: 'final', line: s.line, order: s.line, text: s.text, ...life(s) });
       }
     }
   }
@@ -287,7 +329,7 @@ function attribute(turns, opts) {
     }
   });
   // an answer that repeats an earlier answer is only repeating itself: the information comes from elsewhere
-  const usable = (S, T) => S.order < T.order && !(S.cat === 'history' && (S.turn === T.turn || T.mode === 'answer'));
+  const usable = (S, T) => eligible(S, T) && !(S.cat === 'history' && (S.turn === T.turn || T.mode === 'answer'));
 
   for (const S of sources) {
     const k = tokenize(S.text);
@@ -342,7 +384,7 @@ function attribute(turns, opts) {
     if (T.mode === 'answer') T.step.attr = res;
     else if (res.spans.length) (T.step.argAttr = T.step.argAttr || []).push({ path: T.path, text: T.text, spans: res.spans, stats: res.stats });
   }
-  return sources.map((S) => ({ idx: S.idx, attachmentType: S.attachmentType || null, cat: S.cat, server: S.server || null, label: S.label, sub: S.sub || '', turn: S.turn, sid: S.sid, part: S.part, line: S.line || null, req: S.req || undefined, tool: S.tool || undefined, len: S.text.length, text: opts && opts.keepText ? S.text : undefined }));
+  return sources.map((S) => ({ idx: S.idx, key: sourceKey(S), uid: S.uid != null ? S.uid : String(S.sid), attachmentType: S.attachmentType || null, cat: S.cat, server: S.server || null, label: S.label, sub: S.sub || '', turn: S.turn, sid: S.sid, part: S.part, line: S.line || null, order: S.order, epoch: S.epoch, liveTo: S.liveTo, permanent: S.permanent || undefined, compactSummary: S.compactSummary || undefined, static: S.static || undefined, req: S.req || undefined, tool: S.tool || undefined, len: S.text.length, text: opts && opts.keepText ? S.text : undefined }));
 }
 
-module.exports = { attribute, tokenize };
+module.exports = { attribute, tokenize, compactionModel, eligible, sourceKey };
