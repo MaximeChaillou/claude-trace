@@ -9,6 +9,11 @@
  * transcript modification time and size when not provided), and by the tools targeted by the rules.
  * Only sessions that changed are reread.
  *
+ * Side requests (D30): model calls recorded in the request bodies that match no main-thread step and no
+ * subagent (compaction, summaries, suggestions…). They are not in the transcript, so they are added to the
+ * totals from the response usage of the bodies, by query_source. A session without bodies is counted in
+ * ctx.sideUnknown: its totals exclude side requests.
+ *
  * Guideline-compliance rules live in ~/.claude-trace/rules.json (created with three examples if missing).
  *
  * This module reads nothing from Claude's folders on its own: everything goes through the server's functions.
@@ -17,13 +22,15 @@ const fs = require('fs');
 const crypto = require('crypto');
 const os = require('os');
 const path = require('path');
+// one definition of a retry for the links and the dashboard (D29): same tool among the next RETRY_WINDOW calls of the entry
+const { retries } = require('./flow');
 
 const HOME = path.join(os.homedir(), '.claude-trace');
 const CACHE_FILE = path.join(HOME, 'stats-cache.json');
 const RULES_FILE = path.join(HOME, 'rules.json');
 const CACHE_FORMAT = 'claude-trace-stats';
 // bump whenever the content of a session record changes: the old cache is then ignored
-const CACHE_VERSION = 8;
+const CACHE_VERSION = 9;
 const estTok = (chars) => Math.round((chars || 0) / 4); // estimate: about 4 characters per token
 const EDIT_TOOLS = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit']);
 const norm = (s) => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
@@ -159,7 +166,7 @@ function computeSession(entry, rec, summary, ctx) {
     source: entry.source || 'code', projectDir: entry.projectDir, projectName: entry.projectName || null,
     cwd: (summary && summary.cwd) || entry.projectCwd || null, title: (summary && summary.title) || entry.title || null,
     first: summary && summary.first, last: (summary && summary.last) || new Date(entry.mtimeMs).toISOString(),
-    ctx: { req: [], sum: 0, cacheRead: 0, max: null, sub: [], subSum: 0, subCacheRead: 0 },
+    ctx: { req: [], sum: 0, out: 0, cacheRead: 0, max: null, sub: [], subSum: 0, subOut: 0, subCacheRead: 0 },
     loaded: { skill: {}, mcp: {}, memory: {}, tool: {} }, used: { skill: [], mcp: [], memory: [], tool: [] },
     toolNames: [], ruleTools: ctx.ruleTools, ruleCalls: [],
     waste: { reread: [], retry: [] },
@@ -194,7 +201,7 @@ function computeSession(entry, rec, summary, ctx) {
   const subSeen = new Set();
   const addSub = (sa) => {
     if (!sa || subSeen.has(sa)) return; subSeen.add(sa);
-    for (const c of Object.values(sa.calls || {})) { if (!c.ctx) continue; out.ctx.sub.push(c.ctx); out.ctx.subSum += c.ctx; out.ctx.subCacheRead += c.cr || 0; }
+    for (const c of Object.values(sa.calls || {})) { if (!c.ctx) continue; out.ctx.sub.push(c.ctx); out.ctx.subSum += c.ctx; out.ctx.subOut += c.out || 0; out.ctx.subCacheRead += c.cr || 0; }
   };
   for (const sa of rec.orphanSubagents || []) addSub(sa);
   for (const t of turns) {
@@ -205,6 +212,7 @@ function computeSession(entry, rec, summary, ctx) {
       if (!c.ctx) continue;
       out.ctx.req.push(c.ctx);
       out.ctx.sum += c.ctx;
+      out.ctx.out += c.out || 0;
       if (!out.ctx.max || c.ctx > out.ctx.max.v) out.ctx.max = { v: c.ctx, t: t.index, l: firstLine[msg] || null };
     }
     out.ctx.cacheRead += (t.usage && t.usage.cacheRead) || 0;
@@ -212,6 +220,7 @@ function computeSession(entry, rec, summary, ctx) {
     for (const s of t.steps) if (s.subagent) addSub(s.subagent);
 
     const tools = t.steps.filter((s) => s.kind === 'tool');
+    const retried = new Set(retries(tools).map((x) => x.failed));
     for (const s of t.steps) {
       if (s.kind === 'log' && s.subtype === 'compact_boundary') out.compactions++;
       // only context steps count as loaded context: journal rows (kind 'log') never reach the model
@@ -242,10 +251,7 @@ function computeSession(entry, rec, summary, ctx) {
         const p = fp || s.input.notebook_path;
         for (const k of [...reads.keys()]) if (k.startsWith(p + '|')) reads.delete(k);
       }
-      if (s.isError) {
-        const next = tools[tools.indexOf(s) + 1];
-        if (next && next.name === s.name) out.waste.retry.push({ t: t.index, l: s.line, k: estTok(len + JSON.stringify(s.input || '').length), n: s.name });
-      }
+      if (retried.has(s)) out.waste.retry.push({ t: t.index, l: s.line, k: estTok(len + JSON.stringify(s.input || '').length), n: s.name });
     }
   }
   for (const kind of Object.keys(used)) out.used[kind] = [...used[kind]];
@@ -282,6 +288,33 @@ function evalRule(rule, rec) {
     if (!rule.if.every((x) => testCond(x, c.i))) continue;
     const failed = rule.expect.filter((x) => !testCond(x, c.i));
     out.push({ ok: !failed.length, t: c.t, l: c.l, a: c.a, ts: c.ts, why: failed.map((x) => x.arg + ' ' + (x.op === 'equals' ? '≠ ' + JSON.stringify(x.value) : x.op === 'regex' ? (x.not ? 'matches' : 'does not match') + ' the expression' : '> ' + x.value + ' words')).join(', ') });
+  }
+  return out;
+}
+
+// ---------- side requests (D30) ----------
+/** Sessions that can have side requests: Claude Code sessions (chat conversations from claude.ai have none). */
+const canHaveSide = (r) => r.source !== 'chat' && ((r.ctx && r.ctx.req.length) || (r.ctx && r.ctx.sub && r.ctx.sub.length));
+/**
+ * Side requests of a session from its request-body rows: requests that match no main-thread step and no subagent.
+ * Tokens come from the response usage only (a request without usage is counted in noUsage, never estimated).
+ * mainMatched: requests matched to a main-thread step (fewer than the transcript's requests = bodies cover part of the session).
+ */
+function sideOf(rows) {
+  const out = { requests: 0, ctx: 0, out: 0, noUsage: 0, mainMatched: 0, bySource: {} };
+  for (const x of rows || []) {
+    const kind = x && x.match && x.match.kind;
+    if (kind === 'step') { out.mainMatched++; continue; }
+    if (kind !== 'none') continue;
+    const src = x.query_source || 'unknown';
+    // an unmatched main-thread or subagent request is not a side request (its tokens are counted elsewhere or lost)
+    if (/^(repl_main_thread|agent:)/.test(src)) { out.unmatchedMain = (out.unmatchedMain || 0) + 1; continue; }
+    const b = out.bySource[src] || (out.bySource[src] = { requests: 0, ctx: 0, out: 0 });
+    out.requests++; b.requests++;
+    const u = x.usage;
+    if (!u) { out.noUsage++; continue; }
+    const c = (+u.input || 0) + (+u.cacheRead || 0) + (+u.cacheWrite || 0), o = +u.output || 0;
+    out.ctx += c; out.out += o; b.ctx += c; b.out += o;
   }
   return out;
 }
@@ -418,7 +451,7 @@ function createStats(deps) {
       if (hit && hit.stamp === memoStamp) rows = hit.rows;
       else {
         try { rows = await raw.rawForSession(r.sid); } catch { rows = []; }
-        rows = Array.isArray(rows) ? rows.map((x) => ({ sizes: x && x.sizes, toolSizes: x && Array.isArray(x.toolSizes) ? x.toolSizes : [], match: x && x.match, message_uuid: x && x.message_uuid, message_id: x && x.message_id })) : [];
+        rows = Array.isArray(rows) ? rows.map((x) => ({ sizes: x && x.sizes, toolSizes: x && Array.isArray(x.toolSizes) ? x.toolSizes : [], match: x && x.match, message_uuid: x && x.message_uuid, message_id: x && x.message_id, query_source: (x && x.query_source) || null, usage: (x && x.usage) || null })) : [];
         rawMemo.set(r.key, { stamp: memoStamp, rows });
       }
       if (rows.length) bySession.set(r.key, rows);
@@ -470,13 +503,31 @@ function createStats(deps) {
         topTools: [...toolDefs.values()].sort((a, b) => b.bytes - a.bytes).slice(0, 10).map((d) => ({ name: d.name, bytes: d.bytes, sessions: d.sessions.size })),
       } : null;
     }
+    // side requests: from the bodies when they exist; the sessions without bodies are counted, their totals exclude them
+    const side = { requests: 0, ctx: 0, out: 0, sessions: 0, noUsage: 0, bySource: {} };
+    let sideUnknown = 0, sidePartial = 0, outSum = 0, subOut = 0;
+    for (const r of recs) {
+      outSum += r.ctx.out || 0; subOut += r.ctx.subOut || 0;
+      if (!canHaveSide(r)) continue;
+      const rows = raw.bySession.get(r.key);
+      if (!rows) { sideUnknown++; continue; }
+      const x = sideOf(rows);
+      if (x.mainMatched < r.ctx.req.length) sidePartial++;
+      if (!x.requests) continue;
+      side.sessions++; side.requests += x.requests; side.ctx += x.ctx; side.out += x.out; side.noUsage += x.noUsage;
+      for (const [k, v] of Object.entries(x.bySource)) { const b = side.bySource[k] || (side.bySource[k] = { requests: 0, ctx: 0, out: 0 }); b.requests += v.requests; b.ctx += v.ctx; b.out += v.out; }
+    }
+    side.bySource = Object.entries(side.bySource).map(([source, v]) => ({ source, ...v })).sort((a, b) => b.ctx - a.ctx || b.requests - a.requests);
     const ctx = {
-      requests: req.length, sessions: recs.filter((r) => r.ctx.req.length).length,
+      requests: req.length, out: outSum, sessions: recs.filter((r) => r.ctx.req.length).length,
       mean: req.length ? Math.round(ctxSum / req.length) : 0, median: pctl(req, 0.5), p90: pctl(req, 0.9), max: req.length ? req[req.length - 1] : 0,
       maxAt: maxRec ? { key: maxRec.key, t: maxRec.ctx.max.t, l: maxRec.ctx.max.l } : null,
       cacheReadShare: ctxSum ? cacheRead / ctxSum : 0, hist,
-      sub: { requests: sub.length, sessions: subSessions, mean: sub.length ? Math.round(subSum / sub.length) : 0, median: pctl(sub, 0.5), max: sub.length ? sub[sub.length - 1] : 0, cacheReadShare: subSum ? subCacheRead / subSum : 0 },
+      sub: { requests: sub.length, sessions: subSessions, out: subOut, mean: sub.length ? Math.round(subSum / sub.length) : 0, median: pctl(sub, 0.5), max: sub.length ? sub[sub.length - 1] : 0, cacheReadShare: subSum ? subCacheRead / subSum : 0 },
       raw: { available: raw.available, sessions: raw.bySession.size, breakdown },
+      // main thread + subagents + side requests; sideUnknown sessions have no bodies: their side requests are not in these totals
+      total: { requests: req.length + sub.length + side.requests, ctx: ctxSum + subSum + side.ctx, out: outSum + subOut + side.out },
+      side, sideUnknown, sidePartial,
     };
 
     // 2. loaded context vs used context
@@ -540,7 +591,26 @@ function createStats(deps) {
     const row = (r, t, l, value, detail) => out.push({ key: r.key, title: r.title || r.key, source: r.source, project: projectLabel(r), last: r.last, t: t == null ? null : t, l: l || null, value, detail: detail || '' });
     const m = q.metric;
     if (m === 'ctx') {
-      for (const r of recs) if (r.ctx.max) row(r, r.ctx.max.t, r.ctx.max.l, r.ctx.max.v, 'mean ' + Math.round(r.ctx.sum / r.ctx.req.length) + ' tokens over ' + r.ctx.req.length + ' requests');
+      const raw = await rawFor(recs);
+      for (const r of recs) if (r.ctx.max) {
+        row(r, r.ctx.max.t, r.ctx.max.l, r.ctx.max.v, 'mean ' + Math.round(r.ctx.sum / r.ctx.req.length) + ' tokens over ' + r.ctx.req.length + ' requests');
+        const rows = raw.bySession.get(r.key);
+        // side: null when the session has no request bodies (its side requests are unknown)
+        if (canHaveSide(r)) { const x = rows ? sideOf(rows) : null; out[out.length - 1].side = x ? { requests: x.requests, ctx: x.ctx, out: x.out } : null; }
+      }
+    } else if (m === 'side') {
+      // item: a query_source (optional); mode 'unknown': sessions without request bodies
+      const raw = await rawFor(recs);
+      for (const r of recs) {
+        if (!canHaveSide(r)) continue;
+        const rows = raw.bySession.get(r.key);
+        if (q.mode === 'unknown') { if (!rows) row(r, null, null, r.ctx.req.length, 'no request bodies'); continue; }
+        if (!rows) continue;
+        const x = sideOf(rows);
+        const b = q.item ? x.bySource[q.item] : x;
+        if (!b || !b.requests) continue;
+        row(r, null, null, b.ctx, b.requests + ' side request' + (b.requests > 1 ? 's' : '') + ' · ' + Object.entries(x.bySource).sort((p, q2) => q2[1].requests - p[1].requests).slice(0, 4).map(([k, v]) => k + ' ' + v.requests).join(', '));
+      }
     } else if (m === 'loaded') {
       const [kind, ...rest] = String(q.item || '').split(':'); const key = rest.join(':');
       const raw = kind === 'tool' ? await rawFor(recs) : { bySession: new Map() };

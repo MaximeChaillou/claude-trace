@@ -63,6 +63,12 @@ const SETTING_KEYS = ['model', 'max_tokens', 'thinking', 'context_management', '
 const PARTS = ['tools', 'system', 'systemMsgs', 'history', 'toolResults'];
 const SAFE_ID = /^[A-Za-z0-9._-]{1,200}$/;
 const FORMAT = 'claude-trace-raw-compact';
+// Version of the compacted record. 1: values of non-setting keys dropped (names only in otherKeys), a "create"
+// thread kept only its last message. 2: non-setting keys kept in request.extra, a "create" thread keeps all its
+// messages. Older records stay readable as they are (no migration).
+const RECORD_VERSION = 2;
+// Top-level request keys stored apart (blobs, messages) or deliberately not kept (metadata)
+const STRUCT_KEYS = ['system', 'tools', 'messages', 'metadata'];
 const B = (x) => (x === undefined ? 0 : Buffer.byteLength(JSON.stringify(x)));
 const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
 const pick = (r, keys) => { const o = {}; for (const k of keys) if (r[k] !== undefined) o[k] = r[k]; return o; };
@@ -162,6 +168,7 @@ async function fromRecord(f) {
   const r = f.request || {};
   const q = {};
   for (const k of SETTING_KEYS) if (r[k] !== undefined) q[k] = r[k];
+  if (r.extra && typeof r.extra === 'object') for (const [k, v] of Object.entries(r.extra)) if (q[k] === undefined && !STRUCT_KEYS.includes(k)) q[k] = v;
   if (r.systemHash) q.system = await readBlob(r.systemHash);
   if (r.toolsHash) q.tools = await readBlob(r.toolsHash);
   const sysMsgs = r.systemMessagesHash ? await readBlob(r.systemMessagesHash) : [];
@@ -575,13 +582,17 @@ async function requestDetail(requestId) {
 }
 
 // ---------- compaction ----------
-/** A request's record and the blocks to store by hash. Keeps neither metadata nor history (except the last message, or a thread's messages). */
+/**
+ * A request's record and the blocks to store by hash. Keeps every top-level key except metadata; drops the history
+ * (keeps the last message) unless the request is part of a thread ("create" or "continue"): then all its messages.
+ */
 function makeRecord(e, q, resp, parts) {
   const blobs = [];
   const blob = (v) => { if (v === undefined) return null; const content = JSON.stringify(v); const hash = sha(content); blobs.push({ hash, content }); return hash; };
   const msgs = Array.isArray(q.messages) ? q.messages : [];
   const th = q.thread && typeof q.thread === 'object' ? q.thread : null;
-  const keepAll = !!(th && th.type === 'continue');
+  // a thread's first request ("create") carries its whole history, e.g. the summary of a conversation compaction
+  const keepAll = !!(th && (th.type === 'continue' || th.type === 'create'));
   const kept = keepAll ? msgs : msgs.slice(-1);
   const dropped = keepAll ? [] : msgs.slice(0, -1);
   const sysMsgs = dropped.filter((m) => m && (m.role === 'system' || blocksOf(m).some((b) => b.type === 'tool_addition')));
@@ -593,8 +604,11 @@ function makeRecord(e, q, resp, parts) {
   request.messages = kept;
   request.keptAllMessages = keepAll;
   request.droppedMessages = dropped.length - sysMsgs.length;
-  request.otherKeys = Object.keys(q).filter((k) => !SETTING_KEYS.includes(k) && !['system', 'tools', 'messages'].includes(k));
-  const record = { format: FORMAT, version: 1, compactedAt: new Date().toISOString(), index: pick(e, INDEX_KEYS), request, parts, response: resp };
+  const extra = {};
+  for (const k of Object.keys(q)) if (!SETTING_KEYS.includes(k) && !STRUCT_KEYS.includes(k) && q[k] !== undefined) extra[k] = q[k];
+  request.otherKeys = Object.keys(extra);
+  if (request.otherKeys.length) request.extra = extra;
+  const record = { format: FORMAT, version: RECORD_VERSION, compactedAt: new Date().toISOString(), index: pick(e, INDEX_KEYS), request, parts, response: resp };
   return { record, blobs };
 }
 async function fileSize(f) { try { return (await fs.promises.stat(f)).size; } catch { return 0; } }
@@ -617,9 +631,12 @@ async function verifyCompacted(e, q, resp, recordText) {
   const r = await fromRecord(f);
   if (!same(r.system, q.system)) throw new Error('system prompt differs when read back');
   if (!same(r.tools, q.tools)) throw new Error('tools differ when read back');
-  for (const k of SETTING_KEYS) if (!same(r[k], q[k])) throw new Error('setting ' + k + ' differs when read back');
+  // every top-level key, not only the settings (metadata is not kept: absent from q here)
+  const keys = new Set([...Object.keys(q), ...Object.keys(r)].filter((k) => k !== 'messages' && k !== 'metadata'));
+  for (const k of keys) if (!same(r[k], q[k])) throw new Error((SETTING_KEYS.includes(k) ? 'setting ' : 'key ') + k + ' differs when read back');
   const msgs = Array.isArray(q.messages) ? q.messages : [];
   const keepAll = f.request.keptAllMessages;
+  if (keepAll && !same(r.messages, msgs)) throw new Error('messages differ when read back');
   if (!same(r.messages.slice(r.messages.length - f.request.messages.length), keepAll ? msgs : msgs.slice(-1))) throw new Error('messages differ when read back');
   if (!same(f.response, resp)) throw new Error('response differs when read back');
   if (!same(computeParts(r, 0, resp).toolDefs.map((t) => t.name), computeParts(q, 0, resp).toolDefs.map((t) => t.name))) throw new Error('tool list differs when read back');

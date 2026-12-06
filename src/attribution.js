@@ -385,7 +385,7 @@ function attribute(turns, opts) {
     if (T.mode === 'answer') T.step.attr = res;
     else if (res.spans.length) (T.step.argAttr = T.step.argAttr || []).push({ path: T.path, text: T.text, spans: res.spans, stats: res.stats });
   }
-  return sources.map((S) => ({ idx: S.idx, key: sourceKey(S), uid: S.uid != null ? S.uid : String(S.sid), attachmentType: S.attachmentType || null, cat: S.cat, server: S.server || null, label: S.label, sub: S.sub || '', turn: S.turn, sid: S.sid, part: S.part, line: S.line || null, order: S.order, epoch: S.epoch, liveTo: S.liveTo, permanent: S.permanent || undefined, compactSummary: S.compactSummary || undefined, static: S.static || undefined, req: S.req || undefined, tool: S.tool || undefined, len: S.text.length, text: opts && opts.keepText ? S.text : undefined }));
+  return sources.map((S) => ({ idx: S.idx, key: sourceKey(S), uid: S.uid != null ? S.uid : String(S.sid), attachmentType: S.attachmentType || null, cat: S.cat, server: S.server || null, label: S.label, sub: S.sub || '', turn: S.turn, sid: S.sid, part: S.part, line: S.line || null, order: S.order, epoch: S.epoch, liveTo: S.liveTo, permanent: S.permanent || undefined, compactSummary: S.compactSummary || undefined, static: S.static || undefined, req: S.req || undefined, via: S.via || undefined, tool: S.tool || undefined, len: S.text.length, text: opts && opts.keepText ? S.text : undefined }));
 }
 
 module.exports = { attribute, tokenize, compactionModel, eligible, sourceKey };

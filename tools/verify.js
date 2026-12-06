@@ -14,7 +14,7 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { build, scanIndex, attachRaw, RAW } = require('../src/server.js');
+const { build, scanIndex, attachRaw, attachTranscriptContext, mergeRequestSources, RAW } = require('../src/server.js');
 const { attribute, tokenize, eligible } = require('../src/attribution.js');
 
 // page options (--dir, --desktop-dir, --no-desktop) are read by src/server.js; the rest is a path
@@ -94,6 +94,10 @@ for (const file of files) {
       extraSources = r.extra; rawCheck.sessions++; rawCheck.sources += r.extra.length;
     }
   }
+  // requests recorded in the transcript (Claude Code ≥ 2.1.300): their sources are checked too, merged as the page does
+  const tr = attachTranscriptContext(b, {});
+  rawCheck.transcriptSources = (rawCheck.transcriptSources || 0) + tr.extra.length;
+  extraSources = mergeRequestSources(extraSources, tr.extra, b.info.compactions, tr.byKey);
   const sources = attribute(b.turns, { keepText: true, extraSources, compactions: b.info.compactions });
   sum.ms += Date.now() - t0; sum.sessions++;
   const check = (text, spans, step, what) => {

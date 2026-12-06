@@ -127,6 +127,7 @@ async function scanIndex() {
     }
   }
   for (const root of DESKTOP_ROOTS) await scanDesktop(root, out);
+  await attachDesktopCode(out);
   out.sort((a, b) => b.mtimeMs - a.mtimeMs);
   return out;
 }
@@ -185,6 +186,54 @@ function desktopContextRows(meta) {
   if (Object.keys(settings).length) add({ type: 'desktop_settings', content: JSON.stringify(settings, null, 2) });
   if (typeof meta.memoryGuidelinesTemplate === 'string' && meta.memoryGuidelinesTemplate) add({ type: 'desktop_memory_guidelines', content: meta.memoryGuidelinesTemplate });
   return rows;
+}
+/*
+ * Claude Desktop's Code tab (change 20, D36): claude-code-sessions/<org>/<account>/local_<id>.json holds the
+ * app's metadata (title, model, permission mode, dates) of sessions whose transcript is a Claude Code transcript
+ * in ~/.claude/projects. Read-only. A metadata file is attached to a transcript only when one of its top-level
+ * string values is that transcript's session id (a "local_" prefix removed); nothing is matched by folder or date.
+ * desktopCodeStats counts what matched and what did not.
+ */
+const desktopCodeRoots = () => [...new Set(DESKTOP_ROOTS.map((r) => path.join(path.dirname(r), 'claude-code-sessions')))];
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+let desktopCodeStats = { metaFiles: 0, matched: 0, unmatched: 0, transcriptUnavailable: 0 };
+async function attachDesktopCode(out) {
+  const files = [];
+  const walk = async (dir, depth) => {
+    let items;
+    try { items = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { return; }
+    for (const it of items) {
+      const full = path.join(dir, it.name);
+      if (it.isDirectory() && depth < 4 && !it.name.startsWith('.')) await walk(full, depth + 1);
+      else if (it.isFile() && /^local_.*\.json$/.test(it.name)) files.push(full);
+    }
+  };
+  for (const root of desktopCodeRoots()) await walk(root, 0);
+  const stats = { metaFiles: 0, matched: 0, unmatched: 0, transcriptUnavailable: 0 };
+  const byId = new Map();
+  for (const file of files) {
+    const meta = await readDesktopMeta(file);
+    if (!meta) continue;
+    stats.metaFiles++;
+    const rec = { file, meta, hit: false };
+    for (const v of Object.values(meta)) if (typeof v === 'string') { const id = v.replace(/^local_/, ''); if (UUID_RE.test(id) && !byId.has(id)) byId.set(id, rec); }
+  }
+  for (const e of out) {
+    if (e.source !== 'code') continue;
+    const rec = byId.get(e.id);
+    if (!rec) continue;
+    rec.hit = true;
+    const m = rec.meta;
+    const d = {};
+    for (const k of ['title', 'model', 'permissionMode', 'createdAt', 'lastActivityAt', 'isArchived']) if (m[k] != null && typeof m[k] !== 'object') d[k] = m[k];
+    e.desktopCode = d;
+    e.codeMetaFile = rec.file;
+    if (typeof m.title === 'string' && m.title.trim()) e.title = m.title.trim();
+  }
+  for (const rec of new Set(byId.values())) if (rec.hit) stats.matched++;
+  stats.unmatched = stats.metaFiles - stats.matched;
+  for (const rec of new Set(byId.values())) if (!rec.hit && rec.meta.transcriptUnavailable === true) stats.transcriptUnavailable++;
+  desktopCodeStats = stats;
 }
 async function scanDesktop(root, out) {
   // space: the app's project id when the session is stored under spaces/<id>/
@@ -431,10 +480,111 @@ const shortHash = (s) => crypto.createHash('sha1').update(String(s)).digest('hex
  *    (subtype 'interrupted'), never entries. Task notifications and messages from another agent keep
  *    their origin in the label (originLabel); an unrecognised origin.kind is shown as is, flagged
  *    unknownOrigin and counted in info.unknownOrigin. An API error or <synthetic> text is never final.
+ * 5. Model requests (changes 16, 18). t.calls[msg] (and subagent.calls) keeps ctx, out, cr and adds, only when
+ *    recorded: cw, cw5m, cw1h, think, stop, stopDetails, requestedModel, effort, perTurnEffort, thinkingDisplay,
+ *    cacheMiss, appliedEdits, requestId; then req (key of the request recorded in the transcript, served by
+ *    /api/request?req=<req>&id=<chat key>), exact (its system prompt and tools are recorded) and chainIncomplete.
+ *    Sources taken from a request carry via: 'transcript' (preferred) or 'raw' (request body).
  */
 const SYSTEM_LOG = new Set(['turn_duration', 'api_error', 'away_summary', 'informational', 'bridge_status', 'compact_boundary']);
 const SYSTEM_CONTEXT = new Set(['init', 'local_command']);
 const uidOf = (r, suffix) => (r.uuid || 'L' + r.__line) + (suffix != null ? ':' + suffix : '');
+
+/*
+ * Format layer (change 17). The transcript format is internal to Claude Code and changes between releases.
+ * FORMAT lists every name this parser knows, per category: what it reads and what it knowingly ignores
+ * (observed on Claude Code 2.1.45 to 2.1.337 and on Claude Desktop's audit.jsonl). Anything else is not
+ * guessed: it is counted per Claude Code version (row.version, else the last version seen in the file)
+ * in info.formatUnknown = { '<version>': { <category>: { <name>: count } } }, exposed as chat.formatUnknown.
+ * System subtypes follow contract 1 (SYSTEM_LOG ∪ SYSTEM_CONTEXT); origin kinds follow contract 4.
+ */
+const FORMAT = {
+  row: new Set([
+    // read
+    'user', 'assistant', 'attachment', 'system', 'summary', 'custom-title', 'ai-title', 'api-request', 'api-request-shape', 'api-request-blob',
+    // known, not read: application bookkeeping
+    'atis-latch', 'last-prompt', 'session-owner', 'queue-operation', 'mode', 'agent-setting', 'permission-mode', 'agent-name', 'worktree-state',
+    'cost-state', 'relocated', 'tools-used', 'file-history-snapshot', 'file-history-delta', 'pr-link', 'api-request-route', 'artifact-autoreact-ledger',
+    'isolation-latch', 'artifact-comment-monitor', 'frame-link', 'bridge-session',
+    // known, not read: Claude Desktop audit.jsonl (Agent SDK stream messages)
+    'result', 'rate_limit_event', 'tool_use_summary', 'command_lifecycle',
+  ]),
+  attachment: new Set([
+    'output_style', 'deferred_tools_record', 'prompt_snapshot', 'environment', 'date', 'model', 'session_context', 'credential_org', 'output_style_instructions',
+    'task_reminder', 'deferred_tools_delta', 'queued_command', 'mcp_instructions_delta', 'edited_text_file', 'skill_listing', 'remote_session_change',
+    'agent_listing_delta', 'instructions', 'silent_turn_reminder', 'auto_mode', 'auto_mode_exit', 'total_tokens_reminder', 'read_truncation_notice',
+    'command_permissions', 'structured_output', 'compact_file_reference', 'file',
+    // written by claude-trace itself (Desktop metadata, claude.ai import)
+    'desktop_system_prompt', 'desktop_mcp_tools', 'desktop_mcp_servers', 'desktop_settings', 'desktop_memory_guidelines', 'attached_file',
+  ]),
+  userBlock: new Set(['text', 'tool_result', 'image', 'document']),
+  assistantBlock: new Set(['text', 'thinking', 'redacted_thinking', 'tool_use', 'server_tool_use', 'mcp_tool_use',
+    // documented server-tool results: shown as raw blocks
+    'web_search_tool_result', 'web_fetch_tool_result', 'mcp_tool_result', 'code_execution_tool_result', 'bash_code_execution_tool_result',
+    'text_editor_code_execution_tool_result', 'tool_search_tool_result']),
+  resultBlock: new Set(['text', 'image', 'document', 'tool_reference', 'search_result']),
+  // messages recorded in api-request-blob rows (wire format)
+  blobRole: new Set(['user', 'assistant', 'system']),
+  blobBlock: new Set(['text', 'image', 'document', 'tool_use', 'tool_result', 'thinking', 'redacted_thinking', 'tool_addition', 'tool_removal', 'server_tool_use', 'mcp_tool_use', 'tool_reference']),
+  origin: new Set(['human', 'peer', 'coordinator', 'task-notification']),
+};
+/** Counts, in acc, every name of row r that FORMAT does not know. Returns acc. */
+function countFormat(r, version, acc) {
+  const v = String(version || '?');
+  const add = (cat, name) => { const o = acc[v] || (acc[v] = {}); const c = o[cat] || (o[cat] = {}); name = String(name); c[name] = (c[name] || 0) + 1; };
+  const type = typeof r.type === 'string' ? r.type : '(none)';
+  if (!FORMAT.row.has(type)) add('row', type);
+  if (r.origin && r.origin.kind != null && !FORMAT.origin.has(r.origin.kind)) add('origin', r.origin.kind);
+  if (type === 'system') { const sub = r.subtype || '(none)'; if (!SYSTEM_LOG.has(sub) && !SYSTEM_CONTEXT.has(sub)) add('system', sub); }
+  if (type === 'attachment' && r.attachment && typeof r.attachment === 'object') {
+    if (!FORMAT.attachment.has(r.attachment.type)) add('attachment', r.attachment.type == null ? '(none)' : r.attachment.type);
+    const o = r.attachment.origin;
+    if (o && o.kind != null && !FORMAT.origin.has(o.kind)) add('origin', o.kind);
+  }
+  const blocks = (m, known, cat) => {
+    if (!m || typeof m !== 'object' || typeof m.content === 'string' || m.content == null) return;
+    if (!Array.isArray(m.content)) { add(cat, '(' + typeof m.content + ')'); return; }
+    for (const b of m.content) {
+      if (!b || typeof b !== 'object') continue;
+      if (!known.has(b.type)) add(cat, b.type == null ? '(none)' : b.type);
+      if (b.type === 'tool_result' && Array.isArray(b.content)) for (const x of b.content) if (x && typeof x === 'object' && !FORMAT.resultBlock.has(x.type)) add('resultBlock', x.type == null ? '(none)' : x.type);
+    }
+  };
+  if (type === 'user') blocks(r.message, FORMAT.userBlock, 'userBlock');
+  else if (type === 'assistant') blocks(r.message, FORMAT.assistantBlock, 'assistantBlock');
+  else if (type === 'api-request-blob' && r.message && typeof r.message === 'object') {
+    if (!FORMAT.blobRole.has(r.message.role)) add('blobRole', r.message.role == null ? '(none)' : r.message.role);
+    blocks(r.message, FORMAT.blobBlock, 'blobBlock');
+  }
+  return acc;
+}
+/** Adds the counts of b into a (both { version: { category: { name: n } } }). */
+function mergeFormat(a, b) {
+  for (const [v, cats] of Object.entries(b || {})) for (const [cat, names] of Object.entries(cats)) for (const [n, c] of Object.entries(names)) {
+    const o = a[v] || (a[v] = {}); const x = o[cat] || (o[cat] = {}); x[n] = (x[n] || 0) + c;
+  }
+  return a;
+}
+const formatTotal = (f) => Object.values(f || {}).reduce((n, cats) => n + Object.values(cats).reduce((m, names) => m + Object.values(names).reduce((k, c) => k + c, 0), 0), 0);
+
+/*
+ * Tool result spilled to <session>/tool-results/ (change 18): Claude Code keeps a large result on disk and
+ * the model only sees a preview. Observed markers: the result text starts with <persisted-output> and names
+ * the file ("Full output saved to: <path>"), and Bash results carry toolUseResult.persistedOutputPath /
+ * persistedOutputSize. Flagged only on one of these markers, never from the size alone.
+ */
+function spillOf(text, tur) {
+  const field = tur && typeof tur === 'object' && typeof tur.persistedOutputPath === 'string' ? tur.persistedOutputPath : null;
+  const marker = /^\s*<persisted-output>/.test(text || '');
+  if (!field && !marker) return null;
+  const m = marker ? /Full output saved to:\s*(\S+)/.exec(text) : null;
+  const p = field || (m ? m[1] : null);
+  const out = { via: field ? 'field' : 'marker', previewLen: (text || '').length };
+  if (p) { out.path = p; out.inToolResults = /[\\/]tool-results[\\/]/.test(p); }
+  if (tur && typeof tur.persistedOutputSize === 'number') out.size = tur.persistedOutputSize;
+  else { const s = marker ? /Output too large \(([\d.]+)\s*(B|KB|MB)\)/.exec(text) : null; if (s) out.size = Math.round(parseFloat(s[1]) * (s[2] === 'MB' ? 1048576 : s[2] === 'KB' ? 1024 : 1)); }
+  return out;
+}
 
 function build(rows) {
   const turns = [];
@@ -443,12 +593,14 @@ function build(rows) {
   const toolById = new Map();
   const other = {};
   const sidechain = [];
-  const info = { cwd: null, version: null, entrypoint: null, gitBranch: null, title: null, models: new Set(), first: null, last: null, compactions: [], unknownSystem: {}, unknownOrigin: {} };
+  const info = { cwd: null, version: null, entrypoint: null, gitBranch: null, title: null, models: new Set(), first: null, last: null, compactions: [], unknownSystem: {}, unknownOrigin: {}, formatUnknown: {}, spilled: 0 };
+  // request rows (change 16): kept out of the payload, read by transcriptContext()
+  const api = { reqs: new Map(), shapes: new Map(), blobs: new Map(), refOfMsg: new Map(), ridOfMsg: new Map(), lines: rows };
   let lastContextHash = {};
   let epoch = 0;
 
   function newTurn(prompt) {
-    const t = { index: turns.length + (prompt ? 1 : 0), prompt, steps: [], usage: {}, _msgs: new Map() };
+    const t = { index: turns.length + (prompt ? 1 : 0), prompt, steps: [], usage: {}, _msgs: new Map(), _meta: new Map() };
     if (!prompt) t.index = 0;
     turns.push(t);
     return t;
@@ -465,6 +617,7 @@ function build(rows) {
     if (r.gitBranch && r.gitBranch !== 'HEAD') info.gitBranch = r.gitBranch;
     if (r.timestamp) { info.first = info.first || r.timestamp; info.last = r.timestamp; }
     if (r.isSidechain) { sidechain.push(r); continue; }
+    countFormat(r, info.version, info.formatUnknown);
 
     switch (r.type) {
       case 'user': {
@@ -489,6 +642,8 @@ function build(rows) {
             if (r.sandboxed != null) meta.sandboxed = r.sandboxed;
             if (Object.keys(meta).length) step.meta = meta;
             if (r.toolUseResult && r.toolUseResult.agentId) step.agentId = r.toolUseResult.agentId;
+            const spill = spillOf(text, r.toolUseResult);
+            if (spill) { step.spilled = spill; info.spilled++; }
           } else {
             flushPending();
             turn().steps.push({ kind: 'tool', cat: 'internal', name: '(result without call)', input: null, result: text, resultLen: text.length, isError: !!b.is_error, ...base(r), uid: uidOf(r, 'r' + bi) });
@@ -530,6 +685,21 @@ function build(rows) {
         const m = r.message || {};
         if (m.model && m.model !== '<synthetic>') info.models.add(m.model);
         if (m.id && m.usage) t._msgs.set(m.id, m.usage);
+        if (m.id) {
+          // per model request (change 18): the last row of a message carries the final values
+          const x = t._meta.get(m.id) || {};
+          if (m.stop_reason) x.stop = m.stop_reason;
+          if (m.stop_details != null) x.stopDetails = m.stop_details;
+          if (typeof r.requestedModel === 'string') x.requestedModel = r.requestedModel;
+          if (r.effort != null) x.effort = r.effort;
+          if (r.perTurnEffort != null) x.perTurnEffort = r.perTurnEffort;
+          if (typeof r.thinkingDisplay === 'string') x.thinkingDisplay = r.thinkingDisplay;
+          if (m.diagnostics && m.diagnostics.cache_miss_reason != null) x.cacheMiss = m.diagnostics.cache_miss_reason;
+          if (m.context_management && Array.isArray(m.context_management.applied_edits) && m.context_management.applied_edits.length) x.appliedEdits = m.context_management.applied_edits;
+          if (typeof r.requestRef === 'string') { x.ref = r.requestRef; api.refOfMsg.set(m.id, r.requestRef); }
+          if (typeof r.requestId === 'string') { x.requestId = r.requestId; api.ridOfMsg.set(m.id, r.requestId); }
+          t._meta.set(m.id, x);
+        }
         for (const [bi, b] of blocksOf(m.content).entries()) {
           if (b.type === 'thinking' || b.type === 'redacted_thinking') {
             t.steps.push({ kind: 'thinking', cat: 'model', text: b.thinking || '', durationMs: r.thinkingDurationMs || null, model: m.model, msg: m.id || null, ...base(r), uid: uidOf(r, bi) });
@@ -602,6 +772,15 @@ function build(rows) {
         (cur ? cur.steps : pending).push(step);
         break;
       }
+      case 'api-request':
+        if (typeof r.id === 'string') api.reqs.set(r.id, r);
+        break;
+      case 'api-request-shape':
+        if (typeof r.shapeHash === 'string' && r.shape && typeof r.shape === 'object') api.shapes.set(r.shapeHash, r.shape);
+        break;
+      case 'api-request-blob':
+        if (typeof r.hash === 'string' && r.message && typeof r.message === 'object') api.blobs.set(r.hash, r.message);
+        break;
       case 'summary':
         if (r.summary) info.title = r.summary;
         break;
@@ -634,17 +813,43 @@ function build(rows) {
       u.input += x.input_tokens || 0; u.output += x.output_tokens || 0;
       u.cacheRead += x.cache_read_input_tokens || 0; u.cacheWrite += x.cache_creation_input_tokens || 0;
       if (ctx > u.maxContext) u.maxContext = ctx;
+      // change 18: thinking tokens and cache writes by lifetime, summed only when the API reports them
+      const think = x.output_tokens_details && x.output_tokens_details.thinking_tokens;
+      if (typeof think === 'number') u.thinking = (u.thinking || 0) + think;
+      const cc = x.cache_creation && typeof x.cache_creation === 'object' ? x.cache_creation : null;
+      if (cc && typeof cc.ephemeral_5m_input_tokens === 'number') u.cacheWrite5m = (u.cacheWrite5m || 0) + cc.ephemeral_5m_input_tokens;
+      if (cc && typeof cc.ephemeral_1h_input_tokens === 'number') u.cacheWrite1h = (u.cacheWrite1h || 0) + cc.ephemeral_1h_input_tokens;
     }
     // usage per model request, for the header of each thinking → tools loop
     t.calls = {};
-    for (const [id, x] of t._msgs) t.calls[id] = { ctx: (x.input_tokens || 0) + (x.cache_read_input_tokens || 0) + (x.cache_creation_input_tokens || 0), out: x.output_tokens || 0, cr: x.cache_read_input_tokens || 0 };
-    t.usage = u; delete t._msgs;
+    for (const [id, x] of t._msgs) t.calls[id] = callOf(x, t._meta.get(id));
+    for (const [id, m] of t._meta) {
+      if (m.stop && t.calls[id]) (u.stops = u.stops || {})[m.stop] = (u.stops[m.stop] || 0) + 1;
+    }
+    t.usage = u; delete t._msgs; delete t._meta;
     const start = t.prompt && t.prompt.ts ? Date.parse(t.prompt.ts) : NaN;
     let end = NaN;
     for (const s of t.steps) { const x = Date.parse(s.resultTs || s.ts || ''); if (!isNaN(x)) end = x; }
     if (!isNaN(start) && !isNaN(end) && end > start) t.durationMs = end - start;
   }
-  return { turns, other, sidechain, info: { ...info, models: [...info.models] } };
+  const out = { turns, other, sidechain, info: { ...info, models: [...info.models] } };
+  // the parsed rows are only needed to hash the transcript's own messages: hash now, then release them
+  if (api.reqs.size) lineHashes(api);
+  api.lines = null;
+  Object.defineProperty(out, 'api', { value: api, enumerable: false });
+  return out;
+}
+
+/** One model request: usage (ctx, out, cr as before) and the change-18 fields, present only when recorded. */
+function callOf(x, m) {
+  const c = { ctx: (x.input_tokens || 0) + (x.cache_read_input_tokens || 0) + (x.cache_creation_input_tokens || 0), out: x.output_tokens || 0, cr: x.cache_read_input_tokens || 0, cw: x.cache_creation_input_tokens || 0 };
+  const think = x.output_tokens_details && x.output_tokens_details.thinking_tokens;
+  if (typeof think === 'number') c.think = think;
+  const cc = x.cache_creation && typeof x.cache_creation === 'object' ? x.cache_creation : null;
+  if (cc && typeof cc.ephemeral_5m_input_tokens === 'number') c.cw5m = cc.ephemeral_5m_input_tokens;
+  if (cc && typeof cc.ephemeral_1h_input_tokens === 'number') c.cw1h = cc.ephemeral_1h_input_tokens;
+  if (m) for (const k of ['stop', 'stopDetails', 'requestedModel', 'effort', 'perTurnEffort', 'thinkingDisplay', 'cacheMiss', 'appliedEdits', 'requestId']) if (m[k] != null) c[k] = m[k];
+  return c;
 }
 
 /** Maps a line of Claude Desktop's audit.jsonl log to the field names of Claude Code transcripts. */
@@ -663,6 +868,24 @@ async function loadRows(file) {
 }
 
 const subPrompt = (p) => ({ kind: 'context', cat: 'agent', label: 'Subagent prompt', text: p.text, ts: p.ts, line: p.line, uuid: p.uuid, uid: p.uid, epoch: p.epoch, liveTo: p.liveTo });
+// agent-<id>.meta.json, written by Claude Code next to each subagent transcript (observed, not documented)
+const SUB_META_KEYS = ['agentType', 'description', 'toolUseId', 'model', 'spawnDepth', 'finished'];
+async function readSubMeta(file) {
+  let m;
+  try { m = JSON.parse(await fs.promises.readFile(file, 'utf8')); } catch { return null; }
+  if (!m || typeof m !== 'object') return null;
+  const out = {};
+  for (const k of SUB_META_KEYS) if (m[k] != null && (typeof m[k] !== 'object')) out[k] = m[k];
+  return out;
+}
+function subagentOf(agentId, file, b) {
+  const sa = { agentId, file, steps: b.turns.flatMap((t) => (t.prompt ? [subPrompt(t.prompt)] : []).concat(t.steps)), calls: Object.assign({}, ...b.turns.map((t) => t.calls)), compactions: b.info.compactions };
+  if (b.info.spilled) sa.spilled = b.info.spilled;
+  // kept out of the payload: request rows and unknown format names, merged at the session level
+  Object.defineProperty(sa, 'api', { value: b.api, enumerable: false });
+  Object.defineProperty(sa, 'formatUnknown', { value: b.info.formatUnknown, enumerable: false });
+  return sa;
+}
 async function loadSubagents(entry, mainSidechain) {
   const out = {};
   const dir = entry.subDir || path.join(entry.dir, entry.id, 'subagents');
@@ -673,8 +896,9 @@ async function loadSubagents(entry, mainSidechain) {
     try {
       const { rows } = await loadRows(path.join(dir, f));
       rows.forEach((r) => { r.isSidechain = false; });
-      const b = build(rows);
-      out[agentId] = { agentId, file: f, steps: b.turns.flatMap((t) => (t.prompt ? [subPrompt(t.prompt)] : []).concat(t.steps)), calls: Object.assign({}, ...b.turns.map((t) => t.calls)), compactions: b.info.compactions };
+      out[agentId] = subagentOf(agentId, f, build(rows));
+      const meta = await readSubMeta(path.join(dir, f.replace(/\.jsonl$/, '.meta.json')));
+      if (meta) out[agentId].meta = meta;
     } catch { /* unreadable file */ }
   }
   // older transcripts: subagent turns mixed into the main file
@@ -682,10 +906,25 @@ async function loadSubagents(entry, mainSidechain) {
   for (const r of mainSidechain) { const id = r.agentId || 'inline'; (byAgent[id] = byAgent[id] || []).push({ ...r, isSidechain: false }); }
   for (const [id, rows] of Object.entries(byAgent)) {
     if (out[id]) continue;
-    const b = build(rows);
-    out[id] = { agentId: id, file: null, steps: b.turns.flatMap((t) => (t.prompt ? [subPrompt(t.prompt)] : []).concat(t.steps)), calls: Object.assign({}, ...b.turns.map((t) => t.calls)), compactions: b.info.compactions };
+    out[id] = subagentOf(id, null, build(rows));
   }
   return out;
+}
+/**
+ * Links each subagent to the call that started it: toolUseResult.agentId, else (change 18) the toolUseId
+ * of its meta.json. Returns the set of linked agent ids.
+ */
+function linkSubagents(turns, subagents) {
+  const used = new Set();
+  const byToolUse = new Map();
+  for (const sa of Object.values(subagents)) if (sa.meta && typeof sa.meta.toolUseId === 'string') byToolUse.set(sa.meta.toolUseId, sa);
+  for (const t of turns) for (const s of t.steps) {
+    if (s.kind !== 'tool') continue;
+    let sa = s.agentId ? subagents[s.agentId] : null;
+    if (!sa && !s.agentId && s.id && byToolUse.has(s.id)) { sa = byToolUse.get(s.id); if (used.has(sa.agentId)) sa = null; else s.agentId = sa.agentId; }
+    if (sa) { s.subagent = sa; used.add(sa.agentId); }
+  }
+  return used;
 }
 
 /**
@@ -756,6 +995,244 @@ async function attachRaw(b, rows, entry, subagents) {
   return out;
 }
 
+/*
+ * Requests recorded in the transcript (change 16, Claude Code ≥ 2.1.300, main thread and subagents):
+ *   api-request        { id, querySource, params, thread, shapeHash, base, keep, tail[], … }
+ *   api-request-shape  { shapeHash, shape: { system: [blocks], tools: [definitions] } }
+ *   api-request-blob   { hash, message }   one message per sha256 of its key-sorted JSON
+ *   assistant rows carry requestRef = api-request.id (and requestId, the API's request id).
+ * Messages of a request = messages(base)[:keep] + tail. A tail hash without a blob is one of the transcript's own
+ * user/assistant messages (hashed here the same way); any other hash is counted as unresolved, never guessed.
+ * Exact system prompt of a request = shape.system without the billing header block (cache_control is not text),
+ * then the text of the mid-conversation system messages among its messages; tools = shape.tools, then the
+ * tool_addition / tool_removal blocks of its messages. Same rules as raw.js contextChain on a request body.
+ * Measured limits (AUDIT.md): system prompt equal to the body 1 815/1 815, tools 1 168/1 815 (body log placeholders
+ * for nested MCP schemas, tools added before logging started); no rows for side requests
+ * (compact, away_summary, prompt_suggestion, agent_summary, web_fetch_apply) nor for Desktop sessions (≤ 2.1.219).
+ */
+const stableJson = (v) => JSON.stringify(v, (k, x) => (x && typeof x === 'object' && !Array.isArray(x) ? Object.keys(x).sort().reduce((o, key) => { o[key] = x[key]; return o; }, {}) : x));
+const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
+const isBillingHeader = (t) => /^x-anthropic-billing-header:/.test(t);
+const toolDefOfBlock = (b) => (b && b.tool && typeof b.tool === 'object' ? (b.tool.definition && typeof b.tool.definition === 'object' ? b.tool.definition : b.tool) : null);
+const toolNameOf = (d) => String((d && (d.name || d.type)) || '?');
+const msgBlocks = (m) => (!m || typeof m !== 'object' ? [] : typeof m.content === 'string' ? [{ type: 'text', text: m.content }] : Array.isArray(m.content) ? m.content.filter((b) => b && typeof b === 'object') : []);
+const hidden = (o, k, v) => { Object.defineProperty(o, k, { value: v, enumerable: false }); return v; };
+
+/** Hashes of the transcript's own user/assistant messages (assistant rows of one message merged). Memoised on api. */
+function lineHashes(api) {
+  if (api._lineHashes) return api._lineHashes;
+  const set = new Set();
+  const merged = new Map();
+  for (const r of api.lines || []) {
+    if (!r || (r.type !== 'user' && r.type !== 'assistant') || !r.message || typeof r.message !== 'object') continue;
+    const m = r.message;
+    try {
+      set.add(sha256(stableJson({ role: m.role, content: m.content })));
+      if (typeof m.content === 'string') set.add(sha256(stableJson({ role: m.role, content: [{ type: 'text', text: m.content }] })));
+      if (r.type === 'assistant' && m.id && Array.isArray(m.content)) { if (!merged.has(m.id)) merged.set(m.id, []); merged.get(m.id).push(...m.content); }
+    } catch { /* unserialisable row */ }
+  }
+  for (const c of merged.values()) set.add(sha256(stableJson({ role: 'assistant', content: c })));
+  return hidden(api, '_lineHashes', set);
+}
+/** 'ctx' (system message or tool change), 'blob', 'line' or 'unresolved'. */
+function hashKind(api, h) {
+  const m = api.blobs.get(h);
+  if (m) return m.role === 'system' || msgBlocks(m).some((b) => b.type === 'tool_addition' || b.type === 'tool_removal') ? 'ctx' : 'blob';
+  return lineHashes(api).has(h) ? 'line' : 'unresolved';
+}
+/**
+ * Logical messages of a request, reduced to what matters here: their count and the positions of context
+ * messages and unresolved hashes ([pos, hash, kind]). null when the base chain breaks (missing base, base
+ * shorter than keep, keep without base). Iterative and memoised: chains run to thousands of requests.
+ */
+function logicalOf(api, id) {
+  const memo = api._lists || hidden(api, '_lists', new Map());
+  if (memo.has(id)) return memo.get(id);
+  const stack = [];
+  const seen = new Set();
+  for (let cur = id; cur && !memo.has(cur) && !seen.has(cur);) {
+    seen.add(cur);
+    const q = api.reqs.get(cur);
+    if (!q) { memo.set(cur, null); break; }
+    stack.push(q);
+    cur = typeof q.base === 'string' ? q.base : null;
+  }
+  for (let i = stack.length - 1; i >= 0; i--) {
+    const q = stack[i];
+    const tail = Array.isArray(q.tail) ? q.tail : null;
+    const keep = Number.isInteger(q.keep) && q.keep >= 0 ? q.keep : null;
+    let res = null;
+    if (tail && keep != null) {
+      let prev = null;
+      if (typeof q.base === 'string') { const p = memo.get(q.base); if (p && p.len >= keep) prev = p.marks.filter((x) => x[0] < keep); }
+      else if (keep === 0) prev = [];
+      if (prev) {
+        const marks = prev;
+        tail.forEach((h, j) => { const k = hashKind(api, h); if (k === 'ctx' || k === 'unresolved') marks.push([keep + j, h, k]); });
+        res = { len: keep + tail.length, marks };
+      }
+    }
+    memo.set(q.id, res);
+  }
+  return memo.has(id) ? memo.get(id) : null;
+}
+/** Exact system prompt and tool definitions of one recorded request, with how completely they were resolved. */
+function transcriptContext(api, id) {
+  const q = api && api.reqs.get(id);
+  if (!q) return null;
+  const shape = api.shapes.get(q.shapeHash) || null;
+  const sys = [];
+  const tools = new Map();
+  if (shape) {
+    const sb = Array.isArray(shape.system) ? shape.system : typeof shape.system === 'string' ? [shape.system] : [];
+    for (const b of sb) { const t = typeof b === 'string' ? b : b && typeof b.text === 'string' ? b.text : null; if (t != null && !isBillingHeader(t)) sys.push({ text: t, from: 'system' }); }
+    for (const d of Array.isArray(shape.tools) ? shape.tools : []) if (d && typeof d === 'object') tools.set(toolNameOf(d), { def: d, added: false });
+  }
+  const lg = logicalOf(api, id);
+  const tail = Array.isArray(q.tail) ? q.tail : [];
+  const tailKinds = tail.map((h) => hashKind(api, h));
+  // chain broken: only this request's own new messages can be read
+  const marks = lg ? lg.marks : tail.map((h, j) => [j, h, tailKinds[j]]).filter((x) => x[2] === 'ctx' || x[2] === 'unresolved');
+  let sysMsgs = 0;
+  for (const [, h, kind] of marks) {
+    if (kind !== 'ctx') continue;
+    const m = api.blobs.get(h);
+    for (const b of msgBlocks(m)) {
+      if (b.type === 'tool_addition') { const d = toolDefOfBlock(b); if (d) tools.set(toolNameOf(d), { def: d, added: true }); }
+      else if (b.type === 'tool_removal') { const d = toolDefOfBlock(b); if (d) tools.delete(toolNameOf(d)); }
+      else if (m.role === 'system' && b.type === 'text' && typeof b.text === 'string') { sys.push({ text: b.text, from: 'message' }); sysMsgs++; }
+    }
+  }
+  const seen = new Set(), parts = [];
+  for (const b of sys) { if (!b.text.trim() || seen.has(b.text)) continue; seen.add(b.text); parts.push(b.text); }
+  const count = (k) => tailKinds.filter((x) => x === k).length;
+  const unresolved = lg ? lg.marks.filter((x) => x[2] === 'unresolved').length : null;
+  return {
+    id, shape: !!shape, systemText: parts.join('\n\n'), systemBlocks: sys.map((b) => ({ from: b.from, bytes: Buffer.byteLength(b.text) })), sysMsgs,
+    tools: [...tools].map(([name, t]) => ({ name, def: t.def, added: t.added })),
+    // chain: whole message list known (base chain intact, every hash resolved); tail: this request's own new messages
+    chain: { complete: !!lg && !unresolved, broken: !lg, len: lg ? lg.len : null, unresolved },
+    tail: { n: tail.length, blob: count('blob') + count('ctx'), line: count('line'), unresolved: count('unresolved') },
+    keep: Number.isInteger(q.keep) ? q.keep : null, querySource: q.querySource || null, timestamp: q.timestamp || null, version: q.version || null,
+    params: q.params && typeof q.params === 'object' ? q.params : null, thread: q.thread && typeof q.thread === 'object' ? q.thread : null,
+  };
+}
+/** What annotate needs for every call, without building the system text and tool map. */
+function transcriptStatus(api, id) {
+  const q = api && api.reqs.get(id);
+  if (!q) return null;
+  const lg = logicalOf(api, id);
+  const tail = Array.isArray(q.tail) ? q.tail : [];
+  const unresolvedTail = tail.filter((h) => hashKind(api, h) === 'unresolved').length;
+  const unresolved = lg ? lg.marks.filter((x) => x[2] === 'unresolved').length : null;
+  return { shape: api.shapes.has(q.shapeHash), complete: !!lg && !unresolved, unresolvedTail };
+}
+const ctxStats = () => ({ requests: 0, rawBody: 0, withRef: 0, refMissing: 0, exact: 0, shapeMissing: 0, chainComplete: 0, tailResolved: 0, unresolvedHashes: 0 });
+/**
+ * Change 16: for every model request of the main thread and of each subagent, calls[msg].req names its recorded
+ * request (the API request id when the row has one, as request bodies do, else the api-request id) and
+ * calls[msg].exact says whether its system prompt and tools are fully known (shape row present and the whole message
+ * chain resolved; a request without shape row gets no req and keeps its body). Highlighting sources ("Exact system
+ * prompt (request)", "Tool description · X") are prepared for the main thread exactly as attachRaw does:
+ * first request of each entry and of each compaction epoch inside it, plus the request of the final answer.
+ * When a request also has a request body, the transcript record is preferred (see mergeRequestSources).
+ */
+function attachTranscriptContext(b, subagents) {
+  const out = { extra: [], byKey: new Map(), stats: { main: ctxStats(), sub: ctxStats() } };
+  const cache = new Map();
+  const ctxOf = (api, id) => {
+    if (!cache.has(api)) cache.set(api, new Map());
+    const m = cache.get(api);
+    if (!m.has(id)) m.set(id, transcriptContext(api, id));
+    return m.get(id);
+  };
+  const annotate = (api, calls, requests, st) => {
+    for (const msg of Object.keys(calls || {})) {
+      st.requests++;
+      if (requests && requests[msg]) st.rawBody++;
+      const ref = api && api.refOfMsg.get(msg);
+      if (!ref) continue;
+      st.withRef++;
+      const ctx = transcriptStatus(api, ref);
+      if (!ctx) { st.refMissing++; continue; }
+      if (ctx.complete) st.chainComplete++;
+      if (!ctx.unresolvedTail) st.tailResolved++;
+      st.unresolvedHashes += ctx.unresolvedTail;
+      // a request without its shape row has no recorded system prompt or tools: its body (if any) keeps serving it
+      if (!ctx.shape) { st.shapeMissing++; continue; }
+      st.exact++;
+      const key = api.ridOfMsg.get(msg) || ref;
+      calls[msg].req = key;
+      calls[msg].exact = ctx.complete;
+      if (!ctx.complete) calls[msg].chainIncomplete = true;
+      out.byKey.set(key, { api, id: ref, msg, complete: ctx.complete });
+    }
+  };
+  for (const t of b.turns) annotate(b.api, t.calls, t.requests, out.stats.main);
+  for (const sa of Object.values(subagents || {})) annotate(sa.api, sa.calls, sa.requests, out.stats.sub);
+  if (!b.api || !b.api.reqs.size) return out;
+  const minLine = new Map();
+  for (const t of b.turns) for (const s of t.steps) if (s.msg && s.line != null && !(minLine.get(s.msg) <= s.line)) minLine.set(s.msg, s.line);
+  const cmodel = compactionModel(b.info.compactions);
+  const seen = new Set();
+  for (const t of b.turns) {
+    const msgs = [...new Set(t.steps.map((s) => s.msg).filter((m) => m && t.calls[m] && t.calls[m].req && out.byKey.has(t.calls[m].req)))];
+    if (!msgs.length) continue;
+    const finals = t.steps.filter((s) => s.final && s.msg && msgs.includes(s.msg));
+    const firstOfEpoch = msgs.filter((m, i) => i === 0 || cmodel.epochOf(minLine.get(m)) !== cmodel.epochOf(minLine.get(msgs[i - 1])));
+    const want = [...new Set([...firstOfEpoch, finals.length ? finals[finals.length - 1].msg : null].filter(Boolean))];
+    for (const msg of want) {
+      const key = t.calls[msg].req;
+      const ctx = ctxOf(b.api, b.api.refOfMsg.get(msg));
+      if (!ctx || !ctx.shape) continue;
+      const line = minLine.get(msg) - 0.5;
+      const ep = cmodel.epochOf(line);
+      const add = (o) => { const k = ep + '\u0000' + o.cat + '\u0000' + o.label + '\u0000' + o.text; if (seen.has(k)) return; seen.add(k); out.extra.push({ ...o, turn: t.index, sid: 'req:' + key, uid: 'req:' + key, req: key, line, order: line, static: true, via: 'transcript' }); };
+      if (ctx.systemText) add({ cat: 'context', label: 'Exact system prompt (request)', sub: clip(ctx.systemText, 90), part: 'rawsys', text: ctx.systemText });
+      for (const x of ctx.tools) { const text = RAW.toolText(x.def); if (text) add({ cat: 'tooldef', label: 'Tool description · ' + x.name, sub: clip(text, 90), part: 'rawtool', tool: x.name, text }); }
+    }
+  }
+  return out;
+}
+/**
+ * Request-derived sources from both origins. A request recorded in the transcript takes its sources from the
+ * transcript only (via 'transcript'); request bodies (via 'raw') serve the requests the transcript does not record
+ * (side requests, Claude Desktop, Claude Code before 2.1.300). Measured on this machine (1 815 requests with both):
+ * system prompt identical 1 815/1 815; tools differ because Claude Code's body log replaces nested schemas of MCP
+ * tools added mid-conversation with "[account memory text not recorded]" (1 118 definitions) and because body
+ * chains miss tools added before logging started (111). Then one copy per compaction epoch, the earliest.
+ * recorded: attachTranscriptContext().byKey (requests with a shape row; complete = whole message chain resolved).
+ */
+function mergeRequestSources(rawExtra, trExtra, compactions, recorded) {
+  const cmodel = compactionModel(compactions);
+  const complete = (k) => { const r = recorded && recorded.get(k); return !!(r && r.complete !== false); };
+  const rawKeys = new Set(rawExtra.map((o) => o.req));
+  // complete chain: the transcript replaces the body; incomplete chain (broken base, unresolved hash): the body,
+  // when there is one, is kept and the transcript sources of that request are dropped
+  const all = rawExtra.filter((o) => !complete(o.req)).map((o) => ({ ...o, via: o.via || 'raw' }))
+    .concat(trExtra.filter((o) => complete(o.req) || !rawKeys.has(o.req)));
+  all.sort((a, b) => a.line - b.line || (a.via === 'transcript' ? 0 : 1) - (b.via === 'transcript' ? 0 : 1));
+  const seen = new Set();
+  return all.filter((o) => { const k = cmodel.epochOf(o.line) + '\u0000' + o.cat + '\u0000' + o.label + '\u0000' + o.text; if (seen.has(k)) return false; seen.add(k); return true; });
+}
+/** A recorded request served by /api/request when it has no request body (same field names as raw.js requestDetail where they exist). */
+function transcriptRequestDetail(ref) {
+  const ctx = transcriptContext(ref.api, ref.id);
+  if (!ctx) return null;
+  const p = ctx.params || {};
+  const settings = {};
+  for (const [k, v] of Object.entries(p)) if (k !== 'model' && k !== 'metadata') settings[k] = v;
+  if (ctx.thread) settings.thread = ctx.thread;
+  return {
+    source: 'transcript', request_id: ref.api.ridOfMsg.get(ref.msg) || null, api_request_id: ctx.id, message_id: ref.msg, query_source: ctx.querySource,
+    timestamp: ctx.timestamp, version: ctx.version, model: typeof p.model === 'string' ? p.model : null, settings, exact: ctx.shape && ctx.chain.complete,
+    systemText: ctx.systemText, systemBlocks: ctx.systemBlocks,
+    tools: ctx.tools.map((t) => ({ name: t.name, text: RAW.toolText(t.def), added: t.added, deferred: !!t.def.defer_loading, bytes: Buffer.byteLength(JSON.stringify(t.def)), description: typeof t.def.description === 'string' ? t.def.description : null, input_schema: t.def.input_schema || null, extra: t.def.input_schema ? null : t.def })),
+    chain: ctx.chain, tail: ctx.tail, keep: ctx.keep,
+  };
+}
+
 /** Replaces long texts with a preview + a reference served on demand. */
 function blobify(node, blobs) {
   if (typeof node === 'string') {
@@ -797,6 +1274,11 @@ async function sessionStamp(entry) {
     try { st = await fs.promises.stat(entry.metaFile); } catch { /* metadata gone */ }
     parts.push('m' + (st ? st.mtimeMs + ':' + st.size : '-'));
   }
+  if (entry.codeMetaFile) {
+    let st = null;
+    try { st = await fs.promises.stat(entry.codeMetaFile); } catch { /* metadata gone */ }
+    parts.push('c' + (st ? st.mtimeMs + ':' + st.size : '-'));
+  }
   return parts.join(':');
 }
 const chatStamp = async (entry) => (await sessionStamp(entry)) + ':' + RAW.rawStamp();
@@ -811,10 +1293,7 @@ async function getChatLite(entry) {
   if (entry.source === 'desktop' && entry.metaFile) rows.unshift(...desktopContextRows(await readDesktopMeta(entry.metaFile)));
   const b = build(rows);
   const subagents = await loadSubagents(entry, b.sidechain);
-  const used = new Set();
-  for (const t of b.turns) for (const s of t.steps) {
-    if (s.kind === 'tool' && s.agentId && subagents[s.agentId]) { s.subagent = subagents[s.agentId]; used.add(s.agentId); }
-  }
+  const used = linkSubagents(b.turns, subagents);
   return { turns: b.turns, orphanSubagents: Object.values(subagents).filter((s) => !used.has(s.agentId)) };
 }
 // concurrent analysis requests share one read of the session instead of each re-reading it
@@ -841,12 +1320,11 @@ async function loadChat(entry, stamp) {
   if (entry.source === 'desktop' && entry.metaFile) rows.unshift(...desktopContextRows(await readDesktopMeta(entry.metaFile)));
   const b = build(rows);
   const subagents = await loadSubagents(entry, b.sidechain);
-  const used = new Set();
-  for (const t of b.turns) for (const s of t.steps) {
-    if (s.kind === 'tool' && s.agentId && subagents[s.agentId]) { s.subagent = subagents[s.agentId]; used.add(s.agentId); }
-  }
+  const used = linkSubagents(b.turns, subagents);
   const raw = await attachRaw(b, rows, entry, subagents);
-  const fullSources = attribute(b.turns, { keepText: true, extraSources: raw.extra, compactions: b.info.compactions });
+  const tr = attachTranscriptContext(b, subagents);
+  const reqSources = mergeRequestSources(raw.extra, tr.extra, b.info.compactions, tr.byKey);
+  const fullSources = attribute(b.turns, { keepText: true, extraSources: reqSources, compactions: b.info.compactions });
   const sources = fullSources.map(({ text, ...rest }) => rest);
   for (const t of b.turns) for (const s of t.steps) {
     if (s.kind === 'text' && s.final) { const j = readCache(entry.key, s, opt.judgeModel, fullSources); if (j) s.judge = j; }
@@ -877,10 +1355,19 @@ async function loadChat(entry, stamp) {
     turns: b.turns, sources, judgeModel: opt.judgeModel, flowModel: opt.flowModel, parallel: opt.parallel,
     orphanSubagents: Object.values(subagents).filter((s) => !used.has(s.agentId)),
     raw: raw.count ? { count: raw.count, matched: raw.matched, unmatched: raw.unmatched } : null,
+    // change 16: how many model requests have their exact system prompt and tools recorded in the transcript;
+    // highlighting sources prefer the transcript record when a request body also exists for the same request
+    requestContext: { preferred: 'transcript', sources: { raw: reqSources.filter((o) => o.via === 'raw').length, transcript: reqSources.filter((o) => o.via === 'transcript').length }, main: tr.stats.main, subagents: tr.stats.sub },
+    // change 17: names this parser does not know, per Claude Code version (subagents included)
+    formatUnknown: Object.values(subagents).reduce((acc, sa) => mergeFormat(acc, sa.formatUnknown), mergeFormat({}, b.info.formatUnknown)),
+    // change 18: tool results spilled to tool-results/ (the model saw a preview), subagents with their meta.json
+    spilled: b.info.spilled + Object.values(subagents).reduce((n, sa) => n + (sa.spilled || 0), 0),
+    subagentMeta: { subagents: Object.keys(subagents).length, withMeta: Object.values(subagents).filter((sa) => sa.meta).length },
+    desktopCode: entry.desktopCode || undefined,
   };
   const blobs = [];
   const payload = JSON.stringify(blobify(chat, blobs));
-  const rec = { stamp, payload, blobs, turns: b.turns, fullSources };
+  const rec = { stamp, payload, blobs, turns: b.turns, fullSources, trReq: tr.byKey };
   chatCache.set(entry.key, rec);
   while (chatCache.size > 4) chatCache.delete(chatCache.keys().next().value);
   return rec;
@@ -906,10 +1393,11 @@ async function projectCwd(entry) {
 
 const summaryCache = new Map(); // file -> { stamp, summary }
 async function summarize(entry) {
-  const stamp = entry.mtimeMs + ':' + entry.size;
+  const stamp = entry.mtimeMs + ':' + entry.size + ':' + (entry.title || '');
   const hit = summaryCache.get(entry.file);
   if (hit && hit.stamp === stamp) return hit.summary;
   const s = { key: entry.key, id: entry.id, projectDir: entry.projectDir, size: entry.size, mtimeMs: entry.mtimeMs, title: null, cwd: null, first: null, last: null, turns: 0, tools: 0, version: null, models: [], origins: {} };
+  const fmt = {};
   const models = new Set();
   let named = null;
   await readLines(entry.file, (line) => {
@@ -922,6 +1410,7 @@ async function summarize(entry) {
     if (r.type === 'summary' && r.summary) named = r.summary;
     if (r.type === 'custom-title' || r.type === 'ai-title') named = r.customTitle || r.aiTitle || r.title || named;
     if (r.isSidechain) return;
+    countFormat(r, s.version, fmt);
     if (r.type === 'user') {
       const u = readUserLine(r);
       if (u.isPrompt) { s.turns++; if (!s.title) s.title = clip(u.command || u.text, 110); }
@@ -938,6 +1427,10 @@ async function summarize(entry) {
   s.title = entry.title || named || s.title || '(no user prompt)';
   s.source = entry.source || 'code';
   s.models = [...models];
+  // change 17: names unknown to the parser in this transcript (main file only), per Claude Code version
+  const unknown = formatTotal(fmt);
+  if (unknown) { s.formatUnknown = fmt; s.unknownFormat = unknown; }
+  if (entry.desktopCode) s.desktopCode = entry.desktopCode;
   summaryCache.set(entry.file, { stamp, summary: s });
   return s;
 }
@@ -1212,6 +1705,14 @@ async function handle(req, res) {
     // one model request, on demand: tools, system prompt, settings, sizes and usage (never metadata)
     const id = url.searchParams.get('req') || '';
     if (!/^[A-Za-z0-9._-]{1,200}$/.test(id)) return json(res, 400, { error: 'invalid id' });
+    // change 16: with &id=<chat key>, a request recorded in the transcript is served from it (preferred, as for the
+    // highlighting sources); &via=raw asks for the request body instead
+    const chatKey = url.searchParams.get('id');
+    if (chatKey && url.searchParams.get('via') !== 'raw') {
+      const entry = (await scanIndex()).find((e) => e.key === chatKey);
+      const ref = entry ? (await getChat(entry)).trReq.get(id) : null;
+      if (ref) return json(res, 200, transcriptRequestDetail(ref));
+    }
     const d = await RAW.requestDetail(id).catch((e) => ({ error: e.message }));
     if (!d) return json(res, 404, { error: 'request not found' });
     if (d.error) return json(res, 500, d);
@@ -1264,7 +1765,7 @@ async function handle(req, res) {
     for (const p of by.values()) projects.push({ projectDir: p.projectDir, count: p.count, last: p.last, imported: !!p.imported, source: p.source || 'code', name: p.name, cwd: await projectCwd(p.newest) });
     const exists = ROOTS.map((r) => ({ path: r, exists: fs.existsSync(r) }));
     const desktop = DESKTOP_ROOTS.map((r) => ({ path: r, exists: fs.existsSync(r) }));
-    return json(res, 200, { roots: exists, desktopRoots: desktop, total: index.length, projects, raw: { available: RAW.rawAvailable(), dir: RAW_DIRS[0] } });
+    return json(res, 200, { roots: exists, desktopRoots: desktop, total: index.length, projects, raw: { available: RAW.rawAvailable(), dir: RAW_DIRS[0] }, desktopCode: desktopCodeStats });
   }
   if (url.pathname === '/api/chats') {
     let index = await scanIndex();
@@ -1349,4 +1850,4 @@ if (require.main === module) {
   if (opt.compactRaw) compactCli().then((code) => process.exit(code), (e) => { console.error('Compaction failed: ' + e.message); process.exit(1); });
   else start(opt.port, 0);
 }
-module.exports = { build, categorize, readUserLine, sessionStamp, scanIndex, DESKTOP_ROOTS, attachRaw, loadSubagents, RAW, RAW_DIRS, RAW_COMPACT_DIR };
+module.exports = { build, countFormat, FORMAT, spillOf, transcriptContext, attachTranscriptContext, mergeRequestSources, transcriptRequestDetail, attachDesktopCode, desktopCodeStats: () => desktopCodeStats, getChat, categorize, readUserLine, sessionStamp, scanIndex, DESKTOP_ROOTS, attachRaw, loadSubagents, RAW, RAW_DIRS, RAW_COMPACT_DIR };

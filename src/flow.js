@@ -212,8 +212,7 @@ function excerpt(full, n, later) {
 
 /*
  * Retry (D29): a failed call is retried by a later call to the same tool among the next `window` calls of
- * the same entry. One definition for the links (window 3) and, later, the dashboard (stats.js today looks at
- * the next call only: window 1).
+ * the same entry. One definition, window 3, shared by the links and the dashboard (stats.js imports it).
  *   retryOf(calls, i, window) -> the call that retries calls[i], or null (calls: one entry's tool calls, in order)
  *   retries(calls, window)    -> [{ failed, by }]
  */
