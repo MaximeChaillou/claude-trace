@@ -414,6 +414,7 @@ const ATTACHMENT_LABELS = {
   output_style_instructions: 'Output style instructions',
   total_tokens_reminder: 'Token budget reminder',
   task_reminder: 'Task list reminder',
+  task_status: 'Background task status',
   silent_turn_reminder: 'Silent turn reminder',
   command_permissions: 'Command permissions',
   auto_mode: 'Auto mode',
@@ -511,7 +512,7 @@ const FORMAT = {
   ]),
   attachment: new Set([
     'output_style', 'deferred_tools_record', 'prompt_snapshot', 'environment', 'date', 'model', 'session_context', 'credential_org', 'output_style_instructions',
-    'task_reminder', 'deferred_tools_delta', 'queued_command', 'mcp_instructions_delta', 'edited_text_file', 'skill_listing', 'remote_session_change',
+    'task_reminder', 'task_status', 'deferred_tools_delta', 'queued_command', 'mcp_instructions_delta', 'edited_text_file', 'skill_listing', 'remote_session_change',
     'agent_listing_delta', 'instructions', 'silent_turn_reminder', 'auto_mode', 'auto_mode_exit', 'total_tokens_reminder', 'read_truncation_notice',
     'command_permissions', 'structured_output', 'compact_file_reference', 'file',
     // written by claude-trace itself (Desktop metadata, claude.ai import)

@@ -2565,7 +2565,7 @@ function bestPair(A, B, same) {
   } }
   return best || { ta: (pa[0] || {}).index, tb: (pb[1] || pb[0] || {}).index };
 }
-const NOISE_TYPES = new Set(['date', 'total_tokens_reminder', 'task_reminder', 'silent_turn_reminder', 'credential_org', 'session_context', 'remote_session_change', 'edited_text_file', 'deferred_tools_record', 'auto_mode', 'auto_mode_exit', 'command_permissions', 'queued_command', 'output_style']);
+const NOISE_TYPES = new Set(['date', 'total_tokens_reminder', 'task_reminder', 'task_status', 'silent_turn_reminder', 'credential_org', 'session_context', 'remote_session_change', 'edited_text_file', 'deferred_tools_record', 'auto_mode', 'auto_mode_exit', 'command_permissions', 'queued_command', 'output_style']);
 const NOISE_LABELS = new Set(['System reminder', 'Local command output', 'Task notification']);
 /** Context in effect during an entry: the latest version of each piece, and the union of the tool and skill lists. */
 function contextAt(chat, ti) {

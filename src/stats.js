@@ -30,7 +30,7 @@ const CACHE_FILE = path.join(HOME, 'stats-cache.json');
 const RULES_FILE = path.join(HOME, 'rules.json');
 const CACHE_FORMAT = 'claude-trace-stats';
 // bump whenever the content of a session record changes: the old cache is then ignored
-const CACHE_VERSION = 9;
+const CACHE_VERSION = 10;
 const estTok = (chars) => Math.round((chars || 0) / 4); // estimate: about 4 characters per token
 const EDIT_TOOLS = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit']);
 const norm = (s) => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');

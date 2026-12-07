@@ -45,7 +45,7 @@ const MAX_CITES = 3;           // excerpts a "summary" sentence may cite
 const VERSION = 'v5';           // change when the prompt, schema or cache format changes: old opinions are no longer reused
 const QUOTE_MIN = { tokens: 5, content: 3 }; // a shorter quote proves nothing ("of the")
 const ENTAILMENT = ['supports', 'partially', 'contradicts', 'unrelated'];
-const SKIP_TYPES = new Set(['prompt_snapshot', 'deferred_tools_delta', 'deferred_tools_record', 'agent_listing_delta', 'environment', 'model', 'date', 'credential_org', 'session_context', 'remote_session_change', 'total_tokens_reminder', 'task_reminder', 'silent_turn_reminder', 'auto_mode', 'auto_mode_exit', 'edited_text_file']);
+const SKIP_TYPES = new Set(['prompt_snapshot', 'deferred_tools_delta', 'deferred_tools_record', 'agent_listing_delta', 'environment', 'model', 'date', 'credential_org', 'session_context', 'remote_session_change', 'total_tokens_reminder', 'task_reminder', 'task_status', 'silent_turn_reminder', 'auto_mode', 'auto_mode_exit', 'edited_text_file']);
 
 const hash = (s) => crypto.createHash('sha1').update(String(s)).digest('hex');
 // French and English stop words
