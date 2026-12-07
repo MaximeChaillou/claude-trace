@@ -868,11 +868,47 @@ function withMarkers(text, spans) {
       if (s < cur) continue;
       // a list number ("1.") must stay intact for the list to be recognized
       if (/^\d+$/.test(m[0]) && /[.)]/.test(text[e] || '') && /^[ \t]*$/.test(text.slice(text.lastIndexOf('\n', s - 1) + 1, s))) continue;
-      out += text.slice(cur, s) + '' + i + '' + m[0] + '';
-      cur = e;
+      // punctuation right after the word, still inside the passage, belongs to it (sentence end, comma…)
+      const tail = /^[.,;:!?…"'’”»]+/u.exec(text.slice(e, sp.e));
+      const end = e + (tail ? tail[0].length : 0);
+      out += text.slice(cur, s) + '' + i + '' + text.slice(s, end) + '';
+      cur = end;
     }
   });
   return out + text.slice(cur);
+}
+// Whitespace or punctuation between two highlighted words of the same origin is highlighted too:
+// only a change of origin interrupts the highlight (not a span boundary, nor bold/italic/link markup).
+const INLINE_TAGS = new Set(['STRONG', 'EM', 'B', 'I', 'A', 'CODE', 'SPAN', 'S', 'DEL', 'U']);
+function originKey(root, mk) {
+  const sp = root._spans[+mk.dataset.i];
+  return (sp.src >= 0 && state.chat.sources[sp.src] ? 's' + sp.src : srcOf(sp).label) + '|' + mk.style.getPropertyValue('--c');
+}
+/** Nearest mark.at touching node on one side (dir -1: before, 1: after), crossing only inline markup. */
+function adjacentMark(node, dir, root) {
+  let n = dir < 0 ? node.previousSibling : node.nextSibling;
+  while (!n) {
+    node = node.parentNode;
+    if (!node || node === root || !INLINE_TAGS.has(node.nodeName)) return null;
+    n = dir < 0 ? node.previousSibling : node.nextSibling;
+  }
+  while (n && n.nodeType === 1) {
+    if (n.matches('mark.at')) return n;
+    if (!INLINE_TAGS.has(n.nodeName)) return null;
+    n = dir < 0 ? n.lastChild : n.firstChild;
+  }
+  return null;
+}
+function bridgeGaps(root) {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const gaps = [];
+  for (let t; (t = walker.nextNode());) {
+    const v = t.nodeValue;
+    if (!v || v.length > 12 || /[\p{L}\p{N}\n]/u.test(v) || t.parentNode.closest('mark.at')) continue;
+    const a = adjacentMark(t, -1, root), b = a && adjacentMark(t, 1, root);
+    if (b && originKey(root, a) === originKey(root, b)) gaps.push([t, a]);
+  }
+  for (const [t, a] of gaps) { const g = a.cloneNode(false); g.textContent = t.nodeValue; t.replaceWith(g); }
 }
 function decorate(root, spans, focusable) {
   root.setAttribute('data-attr', '');
@@ -885,12 +921,8 @@ function decorate(root, spans, focusable) {
     mk.style.setProperty('--c', unsup ? 'var(--muted)' : srcColor(src));
     mk.classList.add('c-' + sp.conf);
     if (sp.kind === 'judge') { mk.classList.add('c-judge'); if (!(sp.src >= 0) || sp.unresolved) mk.classList.add('c-own'); }
-    // whitespace or punctuation between two words of the same passage is part of the passage
-    const gap = mk.nextSibling, nx = gap && gap.nextSibling;
-    if (gap && gap.nodeType === 3 && gap.textContent.length <= 6 && nx && nx.nodeType === 1 && nx.matches('mark.at') && nx.dataset.i === mk.dataset.i) {
-      const g = mk.cloneNode(false); g.textContent = gap.textContent; gap.replaceWith(g);
-    }
   }
+  bridgeGaps(root);
   const first = new Set();
   if (focusable !== false) for (const mk of root.querySelectorAll('mark.at')) { if (!first.has(mk.dataset.i)) { first.add(mk.dataset.i); mk.tabIndex = 0; } }
   return root;
