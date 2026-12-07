@@ -857,57 +857,64 @@ function resultLang(step) {
 
 // ---------- highlighting by origin ----------
 const TOKEN_RE = /[\p{L}\p{N}_]+/gu;
-/** Wraps each word of attributed passages in markers (word by word: never straddling Markdown syntax). */
+// punctuation right after a word or a code span, still inside the passage, belongs to it (sentence end, comma…)
+const TAIL_RE = /^[   ]?[.,;:!?…"'’”»]+/u;
+/**
+ * Wraps each word of attributed passages in markers (word by word: never straddling Markdown syntax).
+ * An inline code span lying entirely inside a passage is wrapped whole, backticks included.
+ */
 function withMarkers(text, spans) {
+  const codes = [];
+  for (const m of text.matchAll(/`[^`\n]+`/g)) codes.push([m.index, m.index + m[0].length]);
+  const codeAt = (x) => codes.find(([s, e]) => s <= x && x < e);
   let out = '', cur = 0;
+  const wrap = (i, s, e, lim) => {
+    const tail = TAIL_RE.exec(text.slice(e, lim));
+    const end = e + (tail ? tail[0].length : 0);
+    out += text.slice(cur, s) + '' + i + '' + text.slice(s, end) + '';
+    cur = end;
+  };
   spans.forEach((sp, i) => {
     TOKEN_RE.lastIndex = sp.s;
     let m;
     while ((m = TOKEN_RE.exec(text)) && m.index < sp.e) {
       const s = m.index, e = s + m[0].length;
       if (s < cur) continue;
+      const c = codeAt(s);
+      if (c && c[0] >= sp.s && c[0] >= cur && c[1] <= sp.e) { wrap(i, c[0], c[1], sp.e); TOKEN_RE.lastIndex = cur; continue; }
       // a list number ("1.") must stay intact for the list to be recognized
       if (/^\d+$/.test(m[0]) && /[.)]/.test(text[e] || '') && /^[ \t]*$/.test(text.slice(text.lastIndexOf('\n', s - 1) + 1, s))) continue;
-      // punctuation right after the word, still inside the passage, belongs to it (sentence end, comma…)
-      const tail = /^[.,;:!?…"'’”»]+/u.exec(text.slice(e, sp.e));
-      const end = e + (tail ? tail[0].length : 0);
-      out += text.slice(cur, s) + '' + i + '' + text.slice(s, end) + '';
-      cur = end;
+      wrap(i, s, e, c ? Math.min(sp.e, c[1] - 1) : sp.e);
     }
   });
   return out + text.slice(cur);
 }
 // Whitespace or punctuation between two highlighted words of the same origin is highlighted too:
-// only a change of origin interrupts the highlight (not a span boundary, nor bold/italic/link markup).
-const INLINE_TAGS = new Set(['STRONG', 'EM', 'B', 'I', 'A', 'CODE', 'SPAN', 'S', 'DEL', 'U']);
+// only a change of origin interrupts the highlight (not a span boundary, nor bold/italic/code/link markup).
+const INLINE_TAGS = new Set(['STRONG', 'EM', 'B', 'I', 'A', 'CODE', 'SPAN', 'S', 'DEL', 'U', 'MARK']);
 function originKey(root, mk) {
   const sp = root._spans[+mk.dataset.i];
   return (sp.src >= 0 && state.chat.sources[sp.src] ? 's' + sp.src : srcOf(sp).label) + '|' + mk.style.getPropertyValue('--c');
 }
-/** Nearest mark.at touching node on one side (dir -1: before, 1: after), crossing only inline markup. */
-function adjacentMark(node, dir, root) {
-  let n = dir < 0 ? node.previousSibling : node.nextSibling;
-  while (!n) {
-    node = node.parentNode;
-    if (!node || node === root || !INLINE_TAGS.has(node.nodeName)) return null;
-    n = dir < 0 ? node.previousSibling : node.nextSibling;
-  }
-  while (n && n.nodeType === 1) {
-    if (n.matches('mark.at')) return n;
-    if (!INLINE_TAGS.has(n.nodeName)) return null;
-    n = dir < 0 ? n.lastChild : n.firstChild;
-  }
-  return null;
-}
 function bridgeGaps(root) {
+  const blockOf = (n) => { let p = n.parentNode; while (p !== root && INLINE_TAGS.has(p.nodeName)) p = p.parentNode; return p; };
+  const nodes = [];
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  for (let t; (t = walker.nextNode());) if (t.nodeValue) nodes.push({ t, mk: t.parentNode.closest('mark.at'), blk: blockOf(t) });
+  const bare = (n) => !n.mk && n.t.nodeValue.length <= 12 && !/[\p{L}\p{N}\n]/u.test(n.t.nodeValue);
+  const near = (k, dir) => {
+    for (let j = k + dir; j >= 0 && j < nodes.length && nodes[j].blk === nodes[k].blk; j += dir) {
+      if (nodes[j].mk) return nodes[j].mk;
+      if (!bare(nodes[j])) return null;
+    }
+    return null;
+  };
   const gaps = [];
-  for (let t; (t = walker.nextNode());) {
-    const v = t.nodeValue;
-    if (!v || v.length > 12 || /[\p{L}\p{N}\n]/u.test(v) || t.parentNode.closest('mark.at')) continue;
-    const a = adjacentMark(t, -1, root), b = a && adjacentMark(t, 1, root);
-    if (b && originKey(root, a) === originKey(root, b)) gaps.push([t, a]);
-  }
+  nodes.forEach((n, k) => {
+    if (!bare(n)) return;
+    const a = near(k, -1), b = a && near(k, 1);
+    if (b && originKey(root, a) === originKey(root, b)) gaps.push([n.t, a]);
+  });
   for (const [t, a] of gaps) { const g = a.cloneNode(false); g.textContent = t.nodeValue; t.replaceWith(g); }
 }
 function decorate(root, spans, focusable) {
